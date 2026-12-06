@@ -9,6 +9,17 @@ function highorder_batched_adjoint! end
 function highorder_batched_forward! end
 
 
+function release_highorder_spatial_basis!(basis)
+    CUDA.unsafe_free!(basis)
+    return nothing
+end
+
+function release_highorder_spatial_basis!(basis::PackedSpatialBasis)
+    _packed_spatial_release!(basis)
+    return nothing
+end
+
+
 release_highorder_batched_workspace!(workspace) = nothing
 
 function validate_highorder_normal_options(method, options)

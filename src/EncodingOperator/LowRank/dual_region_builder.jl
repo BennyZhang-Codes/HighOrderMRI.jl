@@ -429,12 +429,13 @@ function joint_dual_region_spatial_basis(
     times::AbstractMatrix{T}, fieldmap::AbstractVector{T},
     bf::AbstractMatrix{T}, kspha_err::AbstractArray{T,3};
     epsilon_H::Real, rank_max=nothing, arrayType::Type{<:AbstractArray}=Array,
-    gpus::Vector{Int}=[0], roi_indices=nothing, kwargs...,
+    gpus::Vector{Int}=[0], roi_indices=nothing, spatial_storage::Symbol=:dense, kwargs...,
 ) where T<:AbstractFloat
     isfinite(epsilon_H) && 0 < epsilon_H < 1 || throw(ArgumentError("epsilon_H must lie in (0,1)"))
     _dual_region_tiers(; rank_max, max_extra_tiers=get(kwargs, :max_extra_tiers, 1))
     T in (Float32, Float64) || throw(ArgumentError("dual-region construction requires Float32 or Float64 inputs"))
     arrayType in (Array, CuArray) || throw(ArgumentError("dual-region construction supports Array or CuArray"))
+    spatial_storage in (:dense, :packed24) || throw(ArgumentError("spatial_storage must be :dense or :packed24"))
     nSam, nDyn = size(times)
     nSam > 0 && nDyn > 0 || throw(ArgumentError("dual-region construction requires nonempty readouts"))
     nv = length(fieldmap)
@@ -445,8 +446,8 @@ function joint_dual_region_spatial_basis(
     length(roi) >= 5 && nv-length(roi) >= 5 && length(unique(roi)) == length(roi) && all(v -> 1 <= v <= nv, roi) ||
         throw(ArgumentError("ROI must contain unique masked voxel ordinals with at least five ROI and five background sites"))
     if arrayType === CuArray
-        length(gpus) == 1 || throw(ArgumentError("native dense dual-region construction requires one GPU; use a spatial deployment for distributed storage"))
-        CUDA.device!(only(gpus))
+        !isempty(gpus) || throw(ArgumentError("a primary GPU is required"))
+        CUDA.device!(first(gpus))
     end
     # Avoid both the full feature copies and host-to-device transfer when even
     # the feature representation alone cannot fit the requested budget.
@@ -467,5 +468,8 @@ function joint_dual_region_spatial_basis(
     A, P = joint_phase_matrices(times, fieldmap, bf, kspha_err)
     arrayType === CuArray && ((A, P) = (CuArray(A), CuArray(P)))
     offsets = collect(1:nSam:nSam*nDyn+1)
-    return _dual_region_build(A, P, roi, offsets; epsilon_H, rank_max, kwargs...)
+    packed = spatial_storage === :packed24
+    return _dual_region_build(A, P, roi, offsets; epsilon_H, rank_max,
+        deploy_spatial=packed ? _dual_region_packed_spatial : _dual_region_dense_spatial,
+        spatial_bytes_per_entry=packed ? 6 : 8, spatial_scale_block=packed ? 32 : 0, kwargs...)
 end

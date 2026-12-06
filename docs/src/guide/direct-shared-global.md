@@ -82,3 +82,8 @@ increased by a factor of 1.5. `memory_fraction`, `max_memory_bytes` and
 is fixed throughout the subsequent reconstruction.
 
 Seeded host index draws use NumPy through the package’s existing PyCall dependency.
+
+By default the spatial factor uses dense `ComplexF32` storage. Set
+`adaptive_options=(; spatial_storage=:packed24)` to store the real and
+imaginary components in 24 bits each, with one FP32 scale per mode and
+32 masked voxels. The final phase check decodes these same stored values.

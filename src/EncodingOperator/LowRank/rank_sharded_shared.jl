@@ -1,10 +1,10 @@
 """GPU-owned rank and coil blocks for the shared high-order representation."""
-mutable struct RankSharedShard{T<:AbstractFloat,P<:AbstractNFFTPlan{T}}
+mutable struct RankSharedShard{T<:AbstractFloat,P<:AbstractNFFTPlan{T},S<:AbstractMatrix{Complex{T}}}
     gpu_id       :: Int
     ranks        :: UnitRange{Int}
     channels     :: UnitRange{Int}
     q            :: CuMatrix{Complex{T}}
-    basis        :: CuMatrix{Complex{T}}
+    basis        :: S
     csm          :: CuMatrix{Complex{T}}
     coil         :: CuVector{Complex{T}}
     mask_idx     :: CuVector{Int32}
@@ -152,7 +152,7 @@ and coil columns among its workers. `gpus` selects encoding workers; set
 transfers. This does not truncate either basis.
 """
 function rank_shared_operator(
-    q::Matrix{Complex{T}}, basis::Matrix{Complex{T}}, csm::Matrix{Complex{T}},
+    q::Matrix{Complex{T}}, basis::Union{Matrix{Complex{T}},PackedSpatialBasis{T}}, csm::Matrix{Complex{T}},
     mask_idx::Vector{Int32}, nodes::Array{T,3}, grid_size::Tuple, L::Int;
     gpus::Vector{Int}, primary_gpu::Int=first(gpus),
     sample_batch_size::Int=12_000_000, verbose::Bool=false,
@@ -202,7 +202,8 @@ function release_rank_shared_shard!(shard::RankSharedShard)
     CUDA.device!(shard.gpu_id)
     CUDA.device_synchronize(; blocking=true)
     shard.nfftplan = nothing
-    for field in (:q, :basis, :csm, :coil, :mask_idx, :weights2, :sqrt_weights)
+    release_highorder_spatial_basis!(shard.basis)
+    for field in (:q, :csm, :coil, :mask_idx, :weights2, :sqrt_weights)
         CUDA.unsafe_free!(getproperty(shard, field))
     end
     for field in fieldnames(typeof(shard.workspace))
@@ -239,8 +240,11 @@ function RankSharedNormalOp(parent::HighOrderLowRankOp{T}) where {T<:AbstractFlo
                 CuVector{Complex{T}}(undef, batch), CuVector{Complex{T}}(undef, batch),
                 CuVector{Complex{T}}(undef, batch), CuVector{Complex{T}}(undef, parent.nVox),
                 CUDA.zeros(Complex{T}, parent.nVox))
+            basis_local = parent.basis isa PackedSpatialBasis ?
+                _packed_spatial_rank_copy(parent.basis, ranks[i], CuArray) :
+                CuArray(@view(parent.basis[:, ranks[i]]))
             RankSharedShard(gpus[i], ranks[i], channels[i],
-                CuArray(@view(parent.q[:, ranks[i]])), CuArray(@view(parent.basis[:, ranks[i]])),
+                CuArray(@view(parent.q[:, ranks[i]])), basis_local,
                 CuArray(@view(parent.csm[:, channels[i]])), CuVector{Complex{T}}(undef, parent.nVox),
                 CuArray(parent.mask_idx), CuVector{T}(undef, batch), CuVector{Complex{T}}(undef, batch),
                 plan, parent.grid_size, rows, workspace, false)

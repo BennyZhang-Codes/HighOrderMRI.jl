@@ -16,12 +16,12 @@ mutable struct MultiGPUHighOrderNormalWorkspace{T<:AbstractFloat}
 end
 
 
-mutable struct MultiGPUHighOrderNormalShard{T<:AbstractFloat, P<:AbstractNFFTPlan{T}, B}
+mutable struct MultiGPUHighOrderNormalShard{T<:AbstractFloat, P<:AbstractNFFTPlan{T}, B, S<:AbstractMatrix{Complex{T}}}
     gpu_id        :: Int
     channels      :: UnitRange{Int}
     readouts      :: UnitRange{Int}
     q             :: CuMatrix{Complex{T}}
-    basis         :: CuMatrix{Complex{T}}
+    basis         :: S
     csm           :: CuMatrix{Complex{T}}
     weights2      :: CuVector{T}
     mask_idx      :: CuVector{Int32}
@@ -168,6 +168,24 @@ function kernel_accumulate_basis_csm!(x_masked, grid_flat, basis, r, csm, c, mas
             idx = mask_idx[v]
             x_masked[v] += grid_flat[idx] * conj(csm[v, c]) * basis[v, r]
         end
+    end
+    return nothing
+end
+
+
+function kernel_accumulate_spatial_basis!(output, input, basis, r, nVox)
+    v = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+    if v <= nVox
+        @inbounds output[v] += input[v] * basis[v, r]
+    end
+    return nothing
+end
+
+
+function kernel_weight_spatial_basis!(output, input, basis, r, nVox)
+    v = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+    if v <= nVox
+        @inbounds output[v] = input[v] * conj(basis[v, r])
     end
     return nothing
 end
@@ -345,7 +363,8 @@ function local_highorder_shared_adjoint!(
             @cuda threads=threads blocks=blocks kernel_gather_csm!(
                 x_l, workspace.grid_adjoint, shard.csm, c, shard.mask_idx, nVox)
         end
-        @views @. workspace.x_output += x_l * shard.basis[:, r]
+        @cuda threads=threads blocks=blocks kernel_accumulate_spatial_basis!(
+            workspace.x_output, x_l, shard.basis, r, nVox)
     end
     # data is the adjoint input, already weighted by the caller when required;
     # applying the normal backend's weights2 here would change A^H.
@@ -571,7 +590,7 @@ function release_multi_gpu_normal_shard!(shard::MultiGPUHighOrderNormalShard)
     empty!(shard.readout_plans)
 
     CUDA.unsafe_free!(shard.q)
-    CUDA.unsafe_free!(shard.basis)
+    release_highorder_spatial_basis!(shard.basis)
     CUDA.unsafe_free!(shard.csm)
     CUDA.unsafe_free!(shard.weights2)
     CUDA.unsafe_free!(shard.mask_idx)
@@ -728,8 +747,13 @@ function MultiGPUHighOrderNormalOp(
     q_host = Matrix{Complex{T}}(Array(op.q))
     # CPU-stored independent factors can be hundreds of GiB; share this bank
     # among worker caches instead of copying it on the host or onto each GPU.
-    basis_host = op.basis isa Union{Matrix{Complex{T}},RegeneratedSpatialBasis{T}} ?
-        op.basis : Matrix{Complex{T}}(Array(op.basis))
+    basis_host = if op.basis isa PackedSpatialBasis
+        nWorker == 1 ? op.basis : _packed_spatial_to_backend(op.basis, Array)
+    elseif op.basis isa Union{Matrix{Complex{T}},RegeneratedSpatialBasis{T}}
+        op.basis
+    else
+        Matrix{Complex{T}}(Array(op.basis))
+    end
     csm_host = Matrix{Complex{T}}(Array(op.csm))
     mask_idx_host = Vector{Int32}(Array(op.mask_idx))
     weights_host = vec(Array(weights))
@@ -783,8 +807,14 @@ function MultiGPUHighOrderNormalOp(
                 capacity=op.per_readout_cache_size, first_plan=nfftplan) : nothing
 
             q_local = gpu_id == primary_gpu ? view(op.q, :, :) : CuArray(q_host)
-            basis_local = streamed ? CuMatrix{Complex{T}}(undef, op.nVox, 0) :
-                (gpu_id == primary_gpu ? view(op.basis, :, :) : CuArray(basis_host))
+            basis_local = if streamed
+                CuMatrix{Complex{T}}(undef, op.nVox, 0)
+            elseif basis_host isa PackedSpatialBasis
+                gpu_id == primary_gpu ? _packed_spatial_borrow(op.basis) :
+                    _packed_spatial_to_backend(basis_host, CuArray)
+            else
+                gpu_id == primary_gpu ? view(op.basis, :, :) : CuArray(basis_host)
+            end
             csm_local = gpu_id == primary_gpu ? view(op.csm, :, channels) : CuArray(@view csm_host[:, channels])
             weights_local = CuArray(weights2_host)
             mask_local = gpu_id == primary_gpu ? view(op.mask_idx, :) : CuArray(mask_idx_host)
@@ -802,7 +832,7 @@ function MultiGPUHighOrderNormalOp(
                 CUDA.zeros(Complex{T}, op.nVox),
             )
 
-            MultiGPUHighOrderNormalShard{T,plan_type,typeof(batched)}(
+            MultiGPUHighOrderNormalShard{T,plan_type,typeof(batched),typeof(basis_local)}(
                 gpu_id,
                 channels,
                 readout_ranges[i],

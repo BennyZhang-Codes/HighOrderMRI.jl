@@ -842,7 +842,7 @@ function HighOrderLowRankOp(
         shared_errors = T[]
     elseif use_joint_adaptive_basis
         if dual_region
-            allowed = (:max_extra_tiers, :max_seconds, :memory_fraction, :max_memory_bytes)
+            allowed = (:max_extra_tiers, :max_seconds, :memory_fraction, :max_memory_bytes, :spatial_storage)
             all(k -> k in allowed, keys(adaptive_options)) ||
                 throw(ArgumentError("Unsupported dual-region adaptive_options. Supported keywords: $allowed"))
             result = joint_dual_region_spatial_basis(times_host, fieldmap_host, bf_err_host, kspha_err_host;
@@ -859,9 +859,15 @@ function HighOrderLowRankOp(
             error("Adaptive basis budget exhausted: $(result.failure_reason)")
         end
         q_host = eltype(result.q) === Complex{T} ? result.q : Complex{T}.(result.q)
-        basis_host = eltype(result.S) === Complex{T} ? result.S : Complex{T}.(result.S)
         q = normal_distribution === :rank ? q_host : arrayType(q_host)
-        basis = normal_distribution === :rank ? basis_host : arrayType(basis_host)
+        if result.S isa PackedSpatialBasis
+            stored = _packed_spatial_as_type(T, result.S)
+            target = normal_distribution === :rank ? Array : arrayType
+            basis = stored.payload isa target ? stored : _packed_spatial_to_backend(stored, target)
+        else
+            stored = eltype(result.S) === Complex{T} ? result.S : Complex{T}.(result.S)
+            basis = normal_distribution === :rank || stored isa arrayType ? stored : arrayType(stored)
+        end
         shared_rank = result.rank
         shared_errors = dual_region ? [result.mask_error, result.roi_error] : [sqrt(result.checks.a2[shared_rank])]
     elseif use_joint_basis
@@ -1237,7 +1243,18 @@ function prod!(y::AbstractVector{Complex{T}}, op::HighOrderLowRankOp{T}, x::Abst
         end
         for r = 1:rank
             column = op.basis_layout === :per_readout && cache === nothing ? (dyn - 1) * op.L + r : r
-            @views @. x_weighted = x_masked * conj(basis[:, column])
+            if basis isa PackedSpatialBasis
+                if x_weighted isa CuArray
+                    @cuda threads=threads blocks=blocks_vox kernel_weight_spatial_basis!(
+                        x_weighted, x_masked, basis, column, op.nVox)
+                else
+                    @inbounds for v in 1:op.nVox
+                        x_weighted[v] = x_masked[v] * conj(basis[v, column])
+                    end
+                end
+            else
+                @views @. x_weighted = x_masked * conj(basis[:, column])
+            end
             for c = 1:op.nCha
                 if grid_flat isa CuArray
                     @cuda threads=threads blocks=blocks_vox kernel_scatter_csm!(grid_flat, x_weighted, op.csm, c, op.mask_idx, op.nVox)
@@ -1319,7 +1336,18 @@ function ctprod!(x::AbstractVector{Complex{T}}, op::HighOrderLowRankOp{T}, y::Ab
                     @views @. x_l += grid_flat[op.mask_idx] * conj(op.csm[:, c])
                 end
             end
-            @views @. x_masked += x_l * basis[:, column]
+            if basis isa PackedSpatialBasis
+                if x_masked isa CuArray
+                    @cuda threads=threads blocks=blocks_vox kernel_accumulate_spatial_basis!(
+                        x_masked, x_l, basis, column, op.nVox)
+                else
+                    @inbounds for v in 1:op.nVox
+                        x_masked[v] += x_l[v] * basis[v, column]
+                    end
+                end
+            else
+                @views @. x_masked += x_l * basis[:, column]
+            end
         end
         cache === nothing || finish_readout!(cache, dyn)
     end
