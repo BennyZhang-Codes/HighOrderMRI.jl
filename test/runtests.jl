@@ -5,6 +5,7 @@ using LinearAlgebra
 include("test_HighOrderLowRank.jl")
 include("test_dual_region_sampling.jl")
 include("test_dual_region_fit.jl")
+include("test_dual_region_builder.jl")
 include("test_HighOrderExplicit.jl")
 include("test_Concomitant.jl")
 include("test_explicit_gpu.jl")
