@@ -17,12 +17,12 @@
     }
   ],
   "schema_version": 1,
-  "source_sha": "fa12c448e1c14e94bc92c4aed1b5160591c111c3",
+  "source_sha": "bab10acdfc6a2cdbcbd5c9c06361e884d04fe4f5",
   "stable": "v0.1.2",
   "targets": [
     {
-      "code_sha": "fa12c448e1c14e94bc92c4aed1b5160591c111c3",
-      "docs_sha": "fa12c448e1c14e94bc92c4aed1b5160591c111c3",
+      "code_sha": "bab10acdfc6a2cdbcbd5c9c06361e884d04fe4f5",
+      "docs_sha": "bab10acdfc6a2cdbcbd5c9c06361e884d04fe4f5",
       "version": "dev"
     },
     {
