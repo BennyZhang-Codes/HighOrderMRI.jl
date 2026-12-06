@@ -230,6 +230,7 @@ end
     times             :: AbstractArray{T, 2}                                                 ;
     method            :: Symbol                    = :incremental_shared                     ,
     strategy          :: Union{Nothing,Symbol}     = nothing                                 ,
+    policy            :: Union{Nothing,Symbol}     = nothing                                 ,
     fieldmap          :: AbstractArray{T}          = zeros(T, grid.matrixSize...)            ,
     csm               :: AbstractArray{Complex{T}} = ones(Complex{T}, grid.matrixSize..., 1) ,
     mask              :: AbstractArray{Bool}       = trues(grid.matrixSize...)               ,
@@ -250,7 +251,7 @@ end
     per_readout_cache_size:: Int                   = 5                                       ,
     per_readout_gather:: Symbol                    = :pipeline                               ,
     per_readout_host_cache_bytes:: Int             = 0                                       ,
-    shared_rank_max   :: Int                       = 128                                     ,
+    shared_rank_max   :: Union{Nothing,Int}        = nothing                                 ,
     shared_basis_tol  :: T                         = T(1e-2)                                 ,
     shared_noadd_check::Bool                       = false                                   ,
     global_basis_tol  :: Union{Nothing,T}          = nothing                                 ,
@@ -289,7 +290,7 @@ The keyword `normal_distribution` selects reconstruction execution;
 Direct Shared Global. It builds a stable snapshot master, fits all actual
 time rows, then uses blocked QR/small SVD and paired residual checks to select
 the final shared rank. K, J and the parent cap start at 128, 512 and 32;
-only a failed check triggers bounded expansion. `shared_rank_max` remains
+only a failed check triggers bounded expansion. For the default Global policy, `shared_rank_max` remains
 the hard parent cap. `adaptive_options` forwards resource and evaluation
 keywords to `joint_adaptive_spatial_basis`; `rsvd_seed` and `rsvd_chunk`
 provide its seed and chunk size. No NFFT setting changes.
@@ -304,6 +305,11 @@ Budget failure fills that report and throws instead of constructing an
 operator from partial factors. Existing `shared_basis_tol` and
 `global_basis_tol` retain their old meanings; Direct Shared Global requires
 `global_basis_tol=nothing` and does not impose `joint_roi_tol`.
+
+With `policy=:dual_region`, `epsilon_H` is tested separately on the whole mask
+and its high-|B0| region using independent samples of the deployed factors.
+An omitted `shared_rank_max` leaves rank selection to the tolerance and the
+resource budget. See the Global strategy guide for the expansion controls.
 
 The Per-readout strategy and its `joint_*` sampling controls remain available
 with their existing per-readout validation semantics.
@@ -566,6 +572,7 @@ function HighOrderLowRankOp(
     times             :: AbstractArray{T, 2}                                                 ;
     method            :: Symbol                    = :incremental_shared                     ,
     strategy          :: Union{Nothing,Symbol}     = nothing                                 ,
+    policy            :: Union{Nothing,Symbol}     = nothing                                 ,
     fieldmap          :: AbstractArray{T}          = zeros(T, grid.matrixSize...)            , 
     csm               :: AbstractArray{Complex{T}} = ones(Complex{T}, grid.matrixSize..., 1) , 
     mask              :: AbstractArray{Bool}       = trues(grid.matrixSize...)               ,
@@ -586,7 +593,7 @@ function HighOrderLowRankOp(
     per_readout_cache_size:: Int                   = 5                                       ,
     per_readout_gather:: Symbol                    = :pipeline                               ,
     per_readout_host_cache_bytes:: Int             = 0                                       ,
-    shared_rank_max   :: Int                       = 128                                     ,
+    shared_rank_max   :: Union{Nothing,Int}        = nothing                                 ,
     shared_basis_tol  :: T                         = T(1e-2)                                 , 
     shared_noadd_check::Bool                       = false                                   ,
     global_basis_tol  :: Union{Nothing,T}          = nothing                                 ,
@@ -623,6 +630,12 @@ function HighOrderLowRankOp(
     basis_layout = method === :per_readout ? :per_readout : :shared
     use_joint_basis = method === :direct_shared
     use_joint_adaptive_basis = use_joint_basis && strategy === :global
+    if policy !== nothing
+        use_joint_adaptive_basis && policy === :dual_region ||
+            throw(ArgumentError("policy=:dual_region requires method=:direct_shared, strategy=:global"))
+    end
+    dual_region = policy === :dual_region
+    rank_cap = isnothing(shared_rank_max) && !dual_region ? 128 : shared_rank_max
 
     nX, nY, nZ = grid.nX, grid.nY, grid.nZ
     nTerm, nSam, nDyn = size(kspha)
@@ -682,7 +695,7 @@ function HighOrderLowRankOp(
         isnothing(joint_basis_report) || (joint_basis_report[] = (
             construction_status=:not_computed, empirical_status=:not_evaluated,
             certification_status=:not_requested, external_audit_status=:not_requested,
-            error_metric=:global_relative_frobenius, failure_reason=:not_completed, rank=0))
+            error_metric=dual_region ? :dual_region_relative_frobenius : :global_relative_frobenius, failure_reason=:not_completed, rank=0))
         isnothing(epsilon_H) && throw(ArgumentError("Direct Shared Global requires epsilon_H"))
         isfinite(epsilon_H) && 0 < epsilon_H < 1 || throw(ArgumentError("epsilon_H must lie in (0,1)"))
         isnothing(joint_roi_tol) || throw(ArgumentError("Direct Shared Global uses global H error, not joint_roi_tol"))
@@ -792,8 +805,8 @@ function HighOrderLowRankOp(
 
     @info "nSam=$nSam, nVox=$nVox, nDyn=$nDyn, nTerm=$nTerm, nCha=$nCha"
 
-    if basis_layout === :shared
-        @assert shared_rank_max > 0 "shared_rank_max must be positive"
+    if basis_layout === :shared && !isnothing(rank_cap)
+        @assert rank_cap > 0 "shared_rank_max must be positive"
     end
     isnothing(global_basis_tol) || global_basis_tol >= zero(T) || throw(ArgumentError("global_basis_tol must be non-negative"))
     @assert rsvd_chunk > 0 "rsvd_chunk must be positive for chunked rSVD"
@@ -809,9 +822,9 @@ function HighOrderLowRankOp(
     rsvd_chunk = min(rsvd_chunk, nVox)
 
     max_possible_shared_rank = use_joint_basis ? min(nVox, nSam * nDyn) : min(nVox, L_rank * nDyn)
-    effective_shared_rank_max = min(shared_rank_max, max_possible_shared_rank)
-    if verbose && basis_layout === :shared && effective_shared_rank_max != shared_rank_max
-        @info("Clamping shared_rank_max", requested=shared_rank_max, effective=effective_shared_rank_max, max_possible=max_possible_shared_rank)
+    effective_shared_rank_max = isnothing(rank_cap) ? max_possible_shared_rank : min(rank_cap, max_possible_shared_rank)
+    if verbose && basis_layout === :shared && !isnothing(rank_cap) && effective_shared_rank_max != rank_cap
+        @info("Clamping shared_rank_max", requested=rank_cap, effective=effective_shared_rank_max, max_possible=max_possible_shared_rank)
     end
 
 
@@ -828,16 +841,39 @@ function HighOrderLowRankOp(
         shared_rank = L_rank
         shared_errors = T[]
     elseif use_joint_adaptive_basis
-        result = joint_adaptive_spatial_basis(times_host, fieldmap_host, bf_err_host, kspha_err_host;
-            epsilon_H, arrayType, rank_max=effective_shared_rank_max,
-            seed=rsvd_seed, chunk_size=rsvd_chunk, adaptive_options...)
+        if dual_region
+            allowed = (:max_extra_tiers, :max_seconds, :memory_fraction, :max_memory_bytes, :spatial_storage)
+            all(k -> k in allowed, keys(adaptive_options)) ||
+                throw(ArgumentError("Unsupported dual-region adaptive_options. Supported keywords: $allowed"))
+            result = joint_dual_region_spatial_basis(times_host, fieldmap_host, bf_err_host, kspha_err_host;
+                epsilon_H, arrayType, gpus, host_master=normal_distribution === :rank,
+                rank_max=rank_cap, seed=rsvd_seed, verbose, chunk_size=rsvd_chunk, adaptive_options...)
+        else
+            result = joint_adaptive_spatial_basis(times_host, fieldmap_host, bf_err_host, kspha_err_host;
+                epsilon_H, arrayType, rank_max=effective_shared_rank_max,
+                seed=rsvd_seed, chunk_size=rsvd_chunk, adaptive_options...)
+        end
         joint_report = (; (k => v for (k, v) in pairs(result) if k ∉ (:q, :S))...)
         isnothing(joint_basis_report) || (joint_basis_report[] = joint_report)
-        result.construction_status === :computed || error("Adaptive basis budget exhausted: $(result.failure_reason)")
-        q = normal_distribution === :rank ? result.q : arrayType(result.q)
-        basis = normal_distribution === :rank ? result.S : arrayType(result.S)
+        if result.construction_status !== :computed
+            if dual_region
+                isnothing(result.S) || _dual_region_projection_free_storage!(result.S)
+                error("Dual-region basis construction failed: $(result.failure_reason)")
+            end
+            error("Adaptive basis budget exhausted: $(result.failure_reason)")
+        end
+        q_host = eltype(result.q) === Complex{T} ? result.q : Complex{T}.(result.q)
+        q = normal_distribution === :rank ? q_host : arrayType(q_host)
+        target = normal_distribution === :rank ? Array : arrayType
+        if result.S isa PackedSpatialBasis
+            stored = _packed_spatial_as_type(T, result.S)
+            basis = stored.payload isa target ? stored : _packed_spatial_to_backend(stored, target)
+        else
+            stored = eltype(result.S) === Complex{T} ? result.S : Complex{T}.(result.S)
+            basis = stored isa target ? stored : target(stored)
+        end
         shared_rank = result.rank
-        shared_errors = [sqrt(result.checks.a2[shared_rank])]
+        shared_errors = dual_region ? [result.mask_error, result.roi_error] : [sqrt(result.checks.a2[shared_rank])]
     elseif use_joint_basis
         q, basis, joint_report = joint_spatial_basis(
             times_host, fieldmap_host, bf_err_host, kspha_err_host;
@@ -1211,7 +1247,18 @@ function prod!(y::AbstractVector{Complex{T}}, op::HighOrderLowRankOp{T}, x::Abst
         end
         for r = 1:rank
             column = op.basis_layout === :per_readout && cache === nothing ? (dyn - 1) * op.L + r : r
-            @views @. x_weighted = x_masked * conj(basis[:, column])
+            if basis isa PackedSpatialBasis
+                if x_weighted isa CuArray
+                    @cuda threads=threads blocks=blocks_vox kernel_weight_spatial_basis!(
+                        x_weighted, x_masked, basis, column, op.nVox)
+                else
+                    @inbounds for v in 1:op.nVox
+                        x_weighted[v] = x_masked[v] * conj(basis[v, column])
+                    end
+                end
+            else
+                @views @. x_weighted = x_masked * conj(basis[:, column])
+            end
             for c = 1:op.nCha
                 if grid_flat isa CuArray
                     @cuda threads=threads blocks=blocks_vox kernel_scatter_csm!(grid_flat, x_weighted, op.csm, c, op.mask_idx, op.nVox)
@@ -1293,7 +1340,18 @@ function ctprod!(x::AbstractVector{Complex{T}}, op::HighOrderLowRankOp{T}, y::Ab
                     @views @. x_l += grid_flat[op.mask_idx] * conj(op.csm[:, c])
                 end
             end
-            @views @. x_masked += x_l * basis[:, column]
+            if basis isa PackedSpatialBasis
+                if x_masked isa CuArray
+                    @cuda threads=threads blocks=blocks_vox kernel_accumulate_spatial_basis!(
+                        x_masked, x_l, basis, column, op.nVox)
+                else
+                    @inbounds for v in 1:op.nVox
+                        x_masked[v] += x_l[v] * basis[v, column]
+                    end
+                end
+            else
+                @views @. x_masked += x_l * basis[:, column]
+            end
         end
         cache === nothing || finish_readout!(cache, dyn)
     end

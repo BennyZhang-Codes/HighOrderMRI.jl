@@ -22,10 +22,10 @@ function NonuniformFFTs._type2_fft!(data::BatchedFFTData)
     return data.us
 end
 
-struct BatchedHighOrderNormalWorkspace{B,M,P,E}
+struct BatchedHighOrderNormalWorkspace{B,M,P,E,S}
     plan::P
     q::CuMatrix{ComplexF32}
-    basis::CuMatrix{ComplexF32}
+    basis::S
     csm::CuMatrix{ComplexF32}
     weights2::CuVector{Float32}
     samples::CuMatrix{ComplexF32}
@@ -179,7 +179,7 @@ function H.highorder_batched_workspace(plan::NonuniformFFTs.NFFTPlan{Float32,3},
             M == 3 || throw(ArgumentError("experimental pruned execution requires NUFFT half-support 3"))
             batched, execution = pruned_batched_plan(batched, starts, windows, ids, chunks, mask_idx, grid_size, options, Val(batch))
         end
-        return BatchedHighOrderNormalWorkspace{batch,M,typeof(batched),typeof(execution)}(batched,q,basis,csm,weights2,
+        return BatchedHighOrderNormalWorkspace{batch,M,typeof(batched),typeof(execution),typeof(basis)}(batched,q,basis,csm,weights2,
             CUDA.zeros(ComplexF32,nt,batch),CUDA.zeros(ComplexF32,nt,batch),
             mask_to_fft,fft_to_mask,deconvolution,starts,windows,permutation,CuArray(ids),CuArray(chunks),execution)
     catch
