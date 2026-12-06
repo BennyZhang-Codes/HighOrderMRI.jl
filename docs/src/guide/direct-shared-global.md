@@ -91,7 +91,11 @@ imaginary components in 24 bits each, with one FP32 scale per mode and
 With `arrayType=CuArray`, passing several device IDs in `gpus` distributes
 the final spatial projection across those devices. Sampling and rank selection
 use the first device. When its memory budget permits, the workers assemble the
-factor there. Otherwise they write aligned tiles into host memory.
+factor there. For packed storage, workers can accumulate whole spatial shards
+when they fit the host and device budgets, then return them through pinned host
+memory for assembly. The workers use aligned tiles when whole shards do not fit
+or pinned storage is unavailable. When the assembled factor cannot fit on the
+first device, the workers write aligned tiles into host memory.
 `normal_distribution=:rank` uses this host master directly and distributes
 mode columns for reconstruction. Single and channel-distributed execution
 require the full spatial factor on each encoding GPU. The report records the

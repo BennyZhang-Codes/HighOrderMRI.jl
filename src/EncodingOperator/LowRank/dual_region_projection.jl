@@ -52,9 +52,24 @@ function _dual_region_projection_free_storage!(S)
     return nothing
 end
 
+function _dual_region_full_shard_bytes(shards, nf, rank, input_element_bytes, input_on_primary)
+    # A worker retains its local packed factor and, unless it can view P in
+    # place, its own copy of the spatial features. Remote results cross the
+    # host once and remain pinned until the primary has assembled them.
+    device = BigInt[]
+    host = BigInt(0)
+    for (i, shard) in enumerate(shards)
+        packed = _dual_region_projection_storage_bytes(length(shard), rank, :packed24)
+        features = i == 1 && input_on_primary ? 0 : BigInt(length(shard))*nf*input_element_bytes
+        push!(device, packed+features)
+        host += features+(i == 1 ? 0 : packed)
+    end
+    return (; device, host)
+end
+
 function _dual_region_projection_plan(nv, nf, ncal, rank, gpus;
     storage, chunk_size, memory_budget_bytes, memory_fraction,
-    primary_memory_bytes, device_memory_bytes, assembly,
+    primary_memory_bytes, device_memory_bytes, assembly, input_element_bytes=8, input_on_primary=false,
 )
     storage in (:dense, :packed24) || throw(ArgumentError("projection storage must be :dense or :packed24"))
     assembly in (:auto, :host, :primary) || throw(ArgumentError("projection assembly must be :auto, :host or :primary"))
@@ -106,14 +121,28 @@ function _dual_region_projection_plan(nv, nf, ncal, rank, gpus;
     end
     chunk = 32fld(chunk, 32)
     chunk >= 32 || throw(DualRegionProjectionBudgetError("projection byte budget cannot hold one aligned 32-voxel scratch tile per worker"))
-    return (; storage, assembly=actual_assembly, output_bytes, input_bytes=Int(input_bytes),
+    scratch = input_bytes+chunk*row_bytes
+    primary_peak_estimate = isempty(gpus) ? 0 :
+        (actual_assembly === :primary_gpu ? output_bytes : 0)+Int(scratch)
+    host_peak_estimate = Int(host_fixed)+length(shards)*chunk*host_row_bytes+
+        (isempty(active_gpus) ? chunk*row_bytes : 0)
+    full_shards = false
+    if storage === :packed24 && actual_assembly === :primary_gpu && length(active_gpus) > 1 && input_element_bytes > 0
+        extra = _dual_region_full_shard_bytes(shards, nf, rank, input_element_bytes, input_on_primary)
+        primary_full = primary_peak_estimate+first(extra.device)
+        host_full = host_peak_estimate+extra.host
+        full_shards = host_full <= memory_budget_bytes && primary_full <= primary_budget &&
+            all(i -> scratch+extra.device[i] <= budgets[i], 2:length(budgets))
+        if full_shards
+            primary_peak_estimate = Int(primary_full)
+            host_peak_estimate = Int(host_full)
+        end
+    end
+    return (; storage, assembly=actual_assembly, full_shards, output_bytes, input_bytes=Int(input_bytes),
         row_bytes, host_row_bytes, chunk_size=chunk, shards, gpus=active_gpus,
         device_available_bytes=available, device_budget_bytes=budgets,
         primary_budget_bytes=primary_budget, host_budget_bytes=memory_budget_bytes,
-        host_peak_estimate=Int(host_fixed)+length(shards)*chunk*host_row_bytes+
-            (isempty(active_gpus) ? chunk*row_bytes : 0),
-        primary_peak_estimate=isempty(gpus) ? 0 :
-            (actual_assembly === :primary_gpu ? output_bytes : 0)+Int(input_bytes)+chunk*row_bytes)
+        host_peak_estimate, primary_peak_estimate)
 end
 
 function _dual_region_projection_allocate(nv, rank, storage, arrayType)
@@ -169,11 +198,16 @@ function _dual_region_projection_worker!(target, P, Acal, co, shard, gpu, plan,
                 if plan.storage === :dense
                     transfer_tile = direct_primary ? tile : Array(tile)
                     _dual_region_projection_write!(target, transfer_tile, start_voxel, :dense, primary_gpu, assembly_lock)
+                elseif direct_primary
+                    # Submit writes to the shared target under the same lock as remote copies.
+                    lock(assembly_lock) do
+                        _packed_spatial_encode_tile!(target, tile, start_voxel)
+                    end
                 else
                     local_packed = _packed_spatial_allocate(Float32, length(ids), size(co, 2),
                         isnothing(gpu) ? Array : CuArray)
                     _packed_spatial_encode_tile!(local_packed, tile, 1)
-                    transfer_packed = direct_primary ? local_packed : _packed_spatial_to_backend(local_packed, Array)
+                    transfer_packed = _packed_spatial_to_backend(local_packed, Array)
                     _dual_region_projection_write!(target, transfer_packed, start_voxel, :packed24, primary_gpu, assembly_lock)
                     _dual_region_projection_free_storage!(local_packed)
                     local_packed = nothing
@@ -202,6 +236,110 @@ function _dual_region_projection_worker!(target, P, Acal, co, shard, gpu, plan,
     return nothing
 end
 
+function _dual_region_pinned_array!(buffers, ::Type{T}, dims::Int...) where T
+    bytes = Base.checked_mul(prod(dims), sizeof(T))
+    buffer = CUDA.alloc(CUDA.HostMemory, bytes, CUDA.MEMHOSTALLOC_PORTABLE)
+    push!(buffers, buffer)
+    return unsafe_wrap(Array, Ptr{T}(pointer(buffer)), dims; own=false)
+end
+
+function _dual_region_project_full_shard!(part, host_input, P, Acal, co, shard, gpu, plan, worker_hook)
+    CUDA.device!(gpu) do
+        remote_input = scratch = local_S = nothing
+        try
+            if isnothing(host_input)
+                input = view(P, shard, :)
+            else
+                remote_input = CuArray(host_input)
+                input = remote_input
+            end
+            local_S = part.payload isa CuArray ? part :
+                _packed_spatial_allocate(Float32, length(shard), size(co, 2), CuArray)
+            scratch = _dual_region_projection_workspace(input, Acal, co, plan.chunk_size)
+            isnothing(worker_hook) || worker_hook(gpu, shard)
+            for lo in 1:plan.chunk_size:length(shard)
+                rows = lo:min(lo+plan.chunk_size-1, length(shard))
+                tile = _dual_region_project_tile!(scratch, view(input, rows, :))
+                _packed_spatial_encode_tile!(local_S, tile, lo)
+            end
+            if part !== local_S
+                copyto!(part.payload, local_S.payload)
+                copyto!(part.scales, local_S.scales)
+            end
+        finally
+            try
+                CUDA.synchronize()
+            finally
+                isnothing(local_S) || local_S === part || _dual_region_projection_free_storage!(local_S)
+                isnothing(scratch) || _dual_region_projection_release!(scratch)
+                isnothing(remote_input) || CUDA.unsafe_free!(remote_input)
+            end
+        end
+    end
+    return nothing
+end
+
+function _dual_region_project_full_shards!(target, P, calibrations, coefficients, plan, worker_hook)
+    return CUDA.device!(first(plan.gpus)) do
+        parts = PackedSpatialBasis[]
+        inputs = Union{Nothing,Matrix{eltype(P)}}[]
+        buffers = CUDA.HostMemory[]
+        rank = size(target, 2)
+        try
+            push!(parts, _packed_spatial_allocate(Float32, length(first(plan.shards)), rank, CuArray))
+            # Reserve all pinned storage before launching any worker. OS pinning limits
+            # can be tighter than the requested host budget; in that case use tiles.
+            try
+                for (i, shard) in enumerate(plan.shards)
+                    n = length(shard)
+                    resident = P isa CuArray && CUDA.device(P) == CUDA.CuDevice(plan.gpus[i])
+                    push!(inputs, resident ? nothing : _dual_region_pinned_array!(buffers, eltype(P), n, size(P, 2)))
+                    if i > 1
+                        payload = _dual_region_pinned_array!(buffers, UInt8, 6n*rank)
+                        scales = _dual_region_pinned_array!(buffers, Float32, cld(n, 32), rank)
+                        push!(parts, PackedSpatialBasis{Float32}(payload, scales, n, rank))
+                    end
+                end
+            catch err
+                if err isa CUDA.OutOfGPUMemoryError || (err isa CUDA.CuError && err.code == CUDA.ERROR_OUT_OF_MEMORY)
+                    return false
+                end
+                rethrow()
+            end
+            for (shard, input) in zip(plan.shards, inputs)
+                isnothing(input) && continue
+                if P isa CuArray
+                    # Copy contiguous feature columns before the source GPU starts projecting.
+                    CUDA.device!(CUDA.device(P)) do
+                        for j in axes(P, 2)
+                            copyto!(input, (j-1)*length(shard)+1, P,
+                                (j-1)*size(P, 1)+first(shard), length(shard))
+                        end
+                    end
+                else
+                    copyto!(input, view(P, shard, :))
+                end
+            end
+            # Every writer owns its shard. Join all tasks before merging or releasing it.
+            @sync for i in eachindex(parts)
+                Threads.@spawn _dual_region_project_full_shard!(parts[i], inputs[i], P, calibrations[i],
+                    coefficients[i], plan.shards[i], plan.gpus[i], plan, worker_hook)
+            end
+            for (shard, part) in zip(plan.shards, parts)
+                _packed_spatial_copy_tile!(target, part, first(shard))
+            end
+        finally
+            try
+                CUDA.synchronize()
+            finally
+                isempty(parts) || _dual_region_projection_free_storage!(first(parts))
+                foreach(CUDA.free, buffers)
+            end
+        end
+        return true
+    end
+end
+
 """
     _dual_region_parallel_spatial(gpus; storage=:dense, kwargs...)
 
@@ -209,7 +347,9 @@ Create a spatial deployment callable for the dual-region builder. Voxel
 shards and scratch tiles align to 32-site packed scale blocks. `assembly=:auto`
 keeps the assembled factor on the first requested GPU when its output, scales,
 calibration inputs and bounded scratch fit that device's free-memory allowance;
-otherwise it writes bounded tiles into a full host factor. No full host factor
+otherwise it writes bounded tiles into a full host factor. With sufficient host
+and device memory, packed multi-GPU workers accumulate independent shards and
+return remote shards through pinned host memory for final assembly. No full host factor
 is allocated for primary-GPU assembly. An empty GPU list uses the CPU.
 """
 function _dual_region_parallel_spatial(gpus::AbstractVector{<:Integer}; kwargs...)
@@ -236,10 +376,12 @@ function _dual_region_parallel_spatial(P, Acal, co;
     target = nothing
     completed = false
     try
+        on_device(a, gpu) = a isa CuArray && CUDA.device(a) == CUDA.CuDevice(gpu)
         plan = _dual_region_projection_plan(size(P, 1), size(P, 2), size(Acal, 1), size(co, 2), ids;
             storage, chunk_size, memory_budget_bytes, memory_fraction,
-            primary_memory_bytes, device_memory_bytes, assembly)
-        on_device(a, gpu) = a isa CuArray && CUDA.device(a) == CUDA.CuDevice(gpu)
+            primary_memory_bytes, device_memory_bytes, assembly,
+            input_element_bytes=isbitstype(eltype(P)) ? sizeof(eltype(P)) : 0,
+            input_on_primary=!isempty(ids) && on_device(P, first(ids)))
         needs_host(a) = isempty(plan.gpus) || any(gpu -> !on_device(a, gpu), plan.gpus)
         host_Acal = needs_host(Acal) ? convert(Matrix{Float64}, _dual_region_projection_host(Acal)) : nothing
         host_co = needs_host(co) ? convert(Matrix{ComplexF64}, _dual_region_projection_host(co)) : nothing
@@ -249,10 +391,16 @@ function _dual_region_parallel_spatial(P, Acal, co;
                 _dual_region_projection_allocate(size(P, 1), size(co, 2), storage, CuArray)
             end
         assembly_lock = ReentrantLock()
+        full_shards = false
         if isempty(plan.gpus)
             _dual_region_projection_worker!(target, P, host_Acal, host_co, only(plan.shards), nothing,
                 plan, assembly_lock, worker_hook)
-        else
+        elseif plan.full_shards
+            calibrations = [on_device(Acal, gpu) ? Acal : host_Acal for gpu in plan.gpus]
+            coefficients = [on_device(co, gpu) ? co : host_co for gpu in plan.gpus]
+            full_shards = _dual_region_project_full_shards!(target, P, calibrations, coefficients, plan, worker_hook)
+        end
+        if !isempty(plan.gpus) && !full_shards
             # @sync waits for every worker even when one fails, before the
             # coordinator releases the shared target or restores its device.
             @sync for (gpu, shard) in zip(plan.gpus, plan.shards)
@@ -272,7 +420,7 @@ function _dual_region_parallel_spatial(P, Acal, co;
         completed = true
         return (; S=target, spatial_block, diagnostics=(;
             storage, element_type=:ComplexF32, projection_backend=isempty(plan.gpus) ? :cpu : :cuda,
-            assembly=plan.assembly, residency=isnothing(primary_gpu) ? :host : :gpu,
+            assembly=plan.assembly, full_shards, residency=isnothing(primary_gpu) ? :host : :gpu,
             primary_gpu, gpus=plan.gpus, shard_ranges=plan.shards,
             bytes=plan.output_bytes, scratch_rows=plan.chunk_size,
             device_available_bytes=plan.device_available_bytes,

@@ -116,6 +116,65 @@ function _dual_region_full_q(A, P, candidate; chunk_size)
     return q
 end
 
+# Generate the same dictionary as _dual_region_evaluate, with reusable GPU tiles.
+function _dual_region_full_q(A::CuMatrix, P::CuMatrix, candidate; chunk_size)
+    tile_rows = min(chunk_size, size(A, 1))
+    rank = candidate.rank
+    parent_width = size(candidate.L, 2)
+    nparent, nextra = length(candidate.Jidx), length(candidate.U)
+    q = Matrix{ComplexF32}(undef, size(A, 1), rank)
+    host_tile = Matrix{ComplexF32}(undef, tile_rows, rank)
+    owned = CuMatrix[]
+    function buffer(T, n, m)
+        result = similar(A, T, n, m)
+        push!(owned, result)
+        return result
+    end
+    try
+        sites = buffer(Float64, nparent, size(P, 2))
+        extra_sites = buffer(Float64, nextra, size(P, 2))
+        @views sites .= P[candidate.Jidx, :]
+        isempty(candidate.U) || (@views extra_sites .= P[candidate.U, :])
+        a = buffer(Float64, tile_rows, size(A, 2))
+        θ = buffer(Float64, tile_rows, max(nparent, nextra))
+        phase = buffer(ComplexF64, tile_rows, nparent)
+        dictionary = buffer(ComplexF64, tile_rows, parent_width + nextra)
+        projected = buffer(ComplexF64, tile_rows, rank)
+        rounded = buffer(ComplexF32, tile_rows, rank)
+        rotation = @view candidate.rotation[:, 1:rank]
+
+        for start_row in 1:tile_rows:size(A, 1)
+            rows = start_row:min(start_row + tile_rows - 1, size(A, 1))
+            n = 1:length(rows)
+            @views begin
+                a[n, :] .= A[rows, :]
+                angles = θ[n, 1:nparent]
+                mul!(angles, a[n, :], transpose(sites))
+                angles .*= 2π
+                h = phase[n, :]
+                h .= complex.(cos.(angles), sin.(angles))
+                parent = dictionary[n, 1:parent_width]
+                mul!(parent, h, candidate.L)
+                # The parent is rounded to ComplexF32 before the FP64 rotation.
+                parent .= ComplexF32.(parent)
+                if nextra > 0
+                    extra_angles = θ[n, 1:nextra]
+                    mul!(extra_angles, a[n, :], transpose(extra_sites))
+                    extra_angles .*= 2π
+                    dictionary[n, parent_width+1:end] .= complex.(cos.(extra_angles), sin.(extra_angles))
+                end
+                mul!(projected[n, :], dictionary[n, :], rotation)
+                rounded[n, :] .= projected[n, :]
+                copyto!(host_tile, rounded)
+                q[rows, :] .= host_tile[n, :]
+            end
+        end
+    finally
+        foreach(CUDA.unsafe_free!, owned)
+    end
+    return q
+end
+
 """
     _dual_region_dense_spatial(P, Acal, co; chunk_size, memory_budget_bytes)
 
@@ -316,11 +375,20 @@ function _dual_region_build(A, P, roi, offsets;
         verbose && @info "Dual-region construction tier" tier=lev K=tier.K J=tier.J cap=tier.cap
         I = measure(:adc_qr, () -> _dual_region_adc_qr(A, P, phys.probes, mass, phys.candidates, tier.K))
         T = rows(min(5120, max(1536, 16cap)), 420941)
+        if lev == 2 && A isa CuArray
+            # Collect discarded GPU temporaries before allocating the second-tier parent workspace.
+            GC.gc(false)
+        end
         J, L, detail = measure(:two_sided_parent,
             () -> _dual_region_parent(A, P, roi, I, T, phys.train, phys.pool, tier.J, cap))
         sub = rows(max(768, 6cap), 191213; endpoints=false)
-        U = measure(:residual_enrichment, () -> _dual_region_extra_voxels(A, P, J, L, sub, phys.rot, tier.extra))
+        U = measure(:residual_enrichment, () -> _dual_region_extra_voxels(A, P, J, L, sub, phys.rot,
+            tier.extra; reuse_outer_product=lev == 2))
         learn = rows(max(1536, 12cap), 191215; endpoints=false)
+        if lev == 2 && A isa CuArray
+            # Only the selected voxel indices are needed from residual enrichment.
+            GC.gc(false)
+        end
         rotation = measure(:weighted_rotation, () -> _dual_region_rotation(A, P, J, L, U, learn, phys.rot, cap, mass))
         size(rotation, 2) > 0 || error("Dual-region rotation has no resolved direction")
         model = (; K=length(I), J=length(J), tier=lev, budgets=tier, I, Jidx=J, L, U, rotation, T, learn, sub)

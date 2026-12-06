@@ -45,6 +45,20 @@ function _dual_region_offsets(offsets, nt=nothing)
     return boundaries
 end
 
+# Both callers validate the voxel bounds before taking the complement.
+function _dual_region_available_voxels(nv::Integer, excluded)
+    blocked = issorted(excluded) ? excluded : sort!(collect(excluded))
+    available = Int[]
+    sizehint!(available, max(0, nv - length(blocked)))
+    first_available = 1
+    for voxel in blocked
+        append!(available, first_available:voxel-1)
+        first_available = voxel + 1
+    end
+    append!(available, first_available:nv)
+    return available
+end
+
 """Return four disjoint spatial and ADC panels, using one-based ordinals.
 
 The ROI and background counts and the weighted interior time strata are the
@@ -57,7 +71,7 @@ function _dual_region_split(nv::Integer, roi, offsets)
     length(sites) >= 5 && length(unique(sites)) == length(sites) &&
         first(sites) >= 1 && last(sites) <= nv ||
         throw(ArgumentError("A split requires unique, in-mask ROI voxels and at least five sites"))
-    background = setdiff(1:nv, sites)
+    background = _dual_region_available_voxels(nv, sites)
     length(background) >= 5 || throw(ArgumentError("Insufficient distinct background sites"))
     prefixes = (:dev, :dev2, :audit, :audit2)
     result = Dict{Symbol,Any}()
@@ -198,7 +212,7 @@ function _dual_region_physical_design(A, P, roi, offsets, excluded_v, excluded_t
     size(A, 2) == size(P, 2) || throw(DimensionMismatch("Phase feature dimensions differ"))
     all(i -> 1 <= i <= size(P, 1), excluded_v) || throw(ArgumentError("Reserved voxel index is out of range"))
     rng = _dual_region_rng(3072124)
-    available = setdiff(1:size(P, 1), excluded_v)
+    available = _dual_region_available_voxels(size(P, 1), excluded_v)
     reservoir = sort!(_dual_region_stratified(available, roi, 16384, 6000, rng).ids)
     landmarks = _dual_region_time_points(offsets, excluded_t, ones(size(A, 1)), 192, 19121;
         endpoints=false)

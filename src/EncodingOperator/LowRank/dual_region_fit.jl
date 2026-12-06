@@ -71,7 +71,7 @@ function _dual_region_parent(A, P, roi, I, rows, train, pool, j, cap)
 end
 
 """Select weighted residual pivots after projecting out the rounded parent."""
-function _dual_region_extra_voxels(A, P, J, L, rows, rot, count)
+function _dual_region_extra_voxels(A, P, J, L, rows, rot, count; reuse_outer_product::Bool=false)
     count >= 0 || throw(ArgumentError("residual augmentation count must be nonnegative"))
     count == 0 && return Int[]
     q = ComplexF64.(ComplexF32.(_dual_region_phase(A[rows, :], P[J, :]) * L))
@@ -83,21 +83,33 @@ function _dual_region_extra_voxels(A, P, J, L, rows, rot, count)
     squared_norm = vec(sum(abs2, residual; dims=1))
     selected = Int[]
     limit = maximum(squared_norm) * 1e-16
-    for iteration in 1:min(count, length(rot.ids), max(0, length(rows) - size(q, 2)))
-        pivot = Int(argmax(squared_norm .* weights))
-        direction = residual[:, pivot]
-        n² = sum(abs2, direction)
-        n² <= limit && break
-        direction ./= sqrt(n²)
-        products = direction' * residual
-        residual .-= direction * products
-        push!(selected, pivot)
-        if iteration % 8 == 0
-            squared_norm = vec(sum(abs2, residual; dims=1))
-        else
-            squared_norm .= max.(squared_norm .- vec(abs2.(products)), 0)
+    outer_product = nothing
+    try
+        for iteration in 1:min(count, length(rot.ids), max(0, length(rows) - size(q, 2)))
+            pivot = Int(argmax(squared_norm .* weights))
+            direction = residual[:, pivot]
+            n² = sum(abs2, direction)
+            n² <= limit && break
+            direction ./= sqrt(n²)
+            products = direction' * residual
+            if reuse_outer_product && residual isa CuArray
+                isnothing(outer_product) && (outer_product = similar(residual))
+                # Materialize the complex product before subtracting, as in direction * products.
+                broadcast!(*, outer_product, direction, products)
+                residual .-= outer_product
+            else
+                residual .-= direction * products
+            end
+            push!(selected, pivot)
+            if iteration % 8 == 0
+                squared_norm = vec(sum(abs2, residual; dims=1))
+            else
+                squared_norm .= max.(squared_norm .- vec(abs2.(products)), 0)
+            end
+            squared_norm[selected] .= 0
         end
-        squared_norm[selected] .= 0
+    finally
+        isnothing(outer_product) || CUDA.unsafe_free!(outer_product)
     end
     return rot.ids[selected]
 end
@@ -130,12 +142,14 @@ function _dual_region_rotation(A, P, J, L, U, learn, rot, cap, mass)
 end
 
 """Return global and ROI weighted RMS errors, with physical ROI mass `mass`."""
-function _dual_region_error(residual, weights, nb, mass)
-    0 < nb < size(residual, 2) || throw(ArgumentError("both error strata must be nonempty"))
-    length(weights) == size(residual, 1) || throw(DimensionMismatch("row weights"))
-    squared = abs2.(residual)
-    background = dot(weights, vec(sum(squared[:, 1:nb]; dims=2))) / nb
-    region = dot(weights, vec(sum(squared[:, nb+1:end]; dims=2))) / (size(residual, 2) - nb)
+function _dual_region_prediction_error!(scratch, prediction, truth, panel, mass)
+    nb, weights = panel.nb, panel.weights
+    0 < nb < size(truth, 2) || throw(ArgumentError("both error strata must be nonempty"))
+    length(weights) == size(truth, 1) || throw(DimensionMismatch("row weights"))
+    squared = reshape(view(scratch, 1:length(truth)), size(truth))
+    @. squared = abs2(prediction - truth)
+    background = dot(weights, vec(sum(@view(squared[:, 1:nb]); dims=2))) / nb
+    region = dot(weights, vec(sum(@view(squared[:, nb+1:end]); dims=2))) / (size(truth, 2) - nb)
     return [sqrt(max(0.0, (1 - mass) * background + mass * region)), sqrt(max(0.0, region))]
 end
 
@@ -153,16 +167,6 @@ function _dual_region_coefficient_map(q)
     threshold = first(values) * 1e-10
     inverse = _dual_region_backend(q, [s > threshold ? inv(s) : 0.0 for s in values])
     return (factor.U .* transpose(inverse)) * factor.Vt
-end
-
-function _dual_region_panel_scores(predictions, truth, panels, mass)
-    return [_dual_region_error(prediction - target, panel.weights, panel.nb, mass)
-        for (prediction, target, panel) in zip(predictions, truth, panels)]
-end
-
-function _dual_region_prefix_result(rank, predictions, truth, panels, mass)
-    errors = _dual_region_panel_scores(predictions, truth, panels, mass)
-    return (; rank, errors, worst=maximum(maximum, errors))
 end
 
 """
@@ -188,37 +192,44 @@ function _dual_region_screen(A, P, qc, qval, cal, panels, mass, tol, limit)
     diagonal = abs.(Array(diag(triangular)))
     stable = all(>(1e-9 * maximum(diagonal)), diagonal)
     truth = [_dual_region_phase(A[panel.rows, :], P[panel.voxels, :]) for panel in panels]
-    calibration_truth = [_dual_region_phase(A[cal, :], P[panel.voxels, :]) for panel in panels]
-    projection = [vectors' * h for h in calibration_truth]
+    calibration = map(panels) do panel
+        h = _dual_region_phase(A[cal, :], P[panel.voxels, :])
+        stable ? vectors' * h : h
+    end
     predictions = [zero(h) for h in truth]
     fitted = stable ? [q / UpperTriangular(triangular) for q in qval] : nothing
+    squared = similar(first(truth), Float64, maximum(length, truth))
+
+    function score_prefix!(rank, modes, trial=nothing)
+        coefficient_map = stable ? nothing : _dual_region_coefficient_map(@view calibration_basis[:, 1:rank])
+        errors = map(eachindex(panels)) do i
+            h = truth[i]
+            dest = isnothing(trial) ? predictions[i] : reshape(view(trial, 1:length(h)), size(h))
+            if stable
+                # Keep the passing coarse prediction intact while testing shorter prefixes.
+                isnothing(trial) || copyto!(dest, predictions[i])
+                α = isnothing(trial) ? one(eltype(dest)) : -one(eltype(dest))
+                @views mul!(dest, fitted[i][:, modes], calibration[i][modes, :], α, one(α))
+            else
+                @views mul!(dest, qval[i][:, 1:rank], coefficient_map' * calibration[i])
+            end
+            _dual_region_prediction_error!(squared, dest, h, panels[i], mass)
+        end
+        return (; rank, errors, worst=maximum(maximum, errors))
+    end
+
     threshold = 0.82 * tol
     records = NamedTuple[]
     previous = 0
     ranks = sort!(unique(vcat(1, collect(4:4:rank_limit), rank_limit)))
     for rank in ranks
-        for i in eachindex(panels)
-            if stable
-                predictions[i] .+= fitted[i][:, previous+1:rank] * projection[i][previous+1:rank, :]
-            else
-                coefficient_map = _dual_region_coefficient_map(calibration_basis[:, 1:rank])
-                predictions[i] = qval[i][:, 1:rank] * (coefficient_map' * calibration_truth[i])
-            end
-        end
-        result = _dual_region_prefix_result(rank, predictions, truth, panels, mass)
+        result = score_prefix!(rank, previous+1:rank)
         push!(records, result)
         if result.worst < threshold
             passed = result
+            trial = previous+1 < rank ? similar(squared, eltype(first(truth))) : nothing
             for reduced_rank in previous+1:rank-1
-                reduced = map(eachindex(panels)) do i
-                    if stable
-                        return predictions[i] - fitted[i][:, reduced_rank+1:rank] *
-                            projection[i][reduced_rank+1:rank, :]
-                    end
-                    coefficient_map = _dual_region_coefficient_map(calibration_basis[:, 1:reduced_rank])
-                    return qval[i][:, 1:reduced_rank] * (coefficient_map' * calibration_truth[i])
-                end
-                test = _dual_region_prefix_result(reduced_rank, reduced, truth, panels, mass)
+                test = score_prefix!(reduced_rank, reduced_rank+1:rank, trial)
                 push!(records, test)
                 if test.worst < threshold
                     passed = test
@@ -241,7 +252,7 @@ function _dual_region_screen(A, P, qc, qval, cal, panels, mass, tol, limit)
         keep = findall(>(first(values) * 1e-10), values)
         vectors = factor.U[:, keep]
         best = (vectors * (vectors' * weighted_truth)) ./ root_weights
-        return _dual_region_error(best - truth[i], panels[i].weights, panels[i].nb, mass)
+        return _dual_region_prediction_error!(squared, best, truth[i], panels[i], mass)
     end
     return records[argmin([record.worst for record in records])], records, ideal
 end

@@ -62,6 +62,10 @@
                         @test Array(actual)[.!vec(mask)] == zeros(ComplexF32,count(!,mask))
                         @test norm(N*x-actual)/norm(actual) < 3f-5
                         @test abs(dot(forward,data)-dot(x,adjoint(op)*data))/max(abs(dot(forward,data)),abs(dot(x,adjoint(op)*data))) < 3f-5
+                        y = CuArray(randn(rng,ComplexF32,length(x)))
+                        lhs, rhs = dot(x,N*y), dot(actual,y)
+                        @test abs(lhs-rhs)/max(abs(lhs),abs(rhs),eps(Float32)) < 3f-5
+                        @test real(dot(x,actual)) > 0
 
                         # All workers' forward/adjoint kernels are checked;
                         # RHS inputs here are bare, with no implicit D.
@@ -87,8 +91,11 @@
                         carrier = cis.(-2π.*(Float64.(reshape(op.nfft_traj,3,:)')*coordinates))
                         phase = ComplexF64.(Array(op.q))*ComplexF64.(Array(op.basis))'
                         coil_maps = ComplexF64.(Array(op.csm))
-                        dense_forward = (carrier.*phase)*(ComplexF64.(host_x).*coil_maps)
+                        dense_encoding = carrier.*phase
+                        dense_forward = dense_encoding*(ComplexF64.(host_x).*coil_maps)
                         @test norm(reshape(Array(forward),ns*nd,nc)-dense_forward)/norm(dense_forward) < 2e-3
+                        dense_normal = vec(sum(conj.(coil_maps).*(dense_encoding'*(Float64.(D).*dense_forward));dims=2))
+                        @test norm(Array(actual)[indices]-dense_normal)/norm(dense_normal) < 4e-3
                         @test_throws ArgumentError normalOperator(op,CuArray(D.+.1f0))
                         close(op)
                         @test backend.state.released
