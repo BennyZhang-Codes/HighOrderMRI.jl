@@ -87,3 +87,12 @@ By default the spatial factor uses dense `ComplexF32` storage. Set
 `adaptive_options=(; spatial_storage=:packed24)` to store the real and
 imaginary components in 24 bits each, with one FP32 scale per mode and
 32 masked voxels. The final phase check decodes these same stored values.
+
+With `arrayType=CuArray`, passing several device IDs in `gpus` distributes
+the final spatial projection across those devices. Sampling and rank selection
+use the first device. When its memory budget permits, the workers assemble the
+factor there. Otherwise they write aligned tiles into host memory.
+`normal_distribution=:rank` uses this host master directly and distributes
+mode columns for reconstruction. Single and channel-distributed execution
+require the full spatial factor on each encoding GPU. The report records the
+actual projection devices, assembly location and factor size.

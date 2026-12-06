@@ -65,7 +65,7 @@ function _dual_region_budget_failure(epsilon_H, memory, estimate;
 end
 
 function _dual_region_memory_estimate(A, P, tier, populations; chunk_size,
-    spatial_bytes_per_entry=8, spatial_scale_block=0, deployment_rank=tier.cap)
+    spatial_bytes_per_entry=8, spatial_scale_block=0, deployment_rank=tier.cap, managed_projection=false)
     nt, nv = size(A, 1), size(P, 1)
     k, j, cap, extra = tier.K, tier.J, tier.cap, tier.extra
     width = min(k, cap) + extra
@@ -89,8 +89,13 @@ function _dual_region_memory_estimate(A, P, tier, populations; chunk_size,
     screening = inputs + 16BigInt(4populations.panel_rows*populations.panel_voxels +
         4ncal*populations.panel_voxels + 4ncal*width)
     tobytes(n) = Int(min(n, typemax(Int)))
+    # Sharded projection sizes its own per-device tiles and chooses residency
+    # after the actual rank is known. Reserve only Q and its generation here.
+    if managed_projection
+        deployment = inputs + 16BigInt(min(chunk_size, nt))*max(width, j)
+    end
     backend_peak = max(training, deployment, screening)
-    host_peak = A isa CuArray ? inputs+qbytes+sbytes : qbytes+sbytes+backend_peak
+    host_peak = A isa CuArray ? inputs+qbytes+(managed_projection ? 0 : sbytes) : qbytes+sbytes+backend_peak
     return (; host_bytes=tobytes(host_peak), backend_bytes=tobytes(backend_peak),
         factor_bytes=tobytes(qbytes+sbytes), q_bytes=tobytes(qbytes),
         spatial_bytes=tobytes(sbytes), calibration_rows=ncal, dictionary_width=width,
@@ -159,9 +164,10 @@ function _dual_region_panel_error(A, P, deployed, panel, mass; chunk_size)
         t = rows[at]
         q = ComplexF64.(_dual_region_backend(A, deployed.q[t, :]))
         residual = q * adjoint(s) - _dual_region_phase(A[t, :], P[sites, :])
-        mse = _dual_region_host(abs2.(residual))
-        background += dot(host_weights[at], vec(sum(@view(mse[:, 1:nb]); dims=2))) / nb
-        roi += dot(host_weights[at], vec(sum(@view(mse[:, nb+1:end]); dims=2))) / nr
+        bg_mse = vec(_dual_region_host(sum(abs2, @view(residual[:, 1:nb]); dims=2)))
+        roi_mse = vec(_dual_region_host(sum(abs2, @view(residual[:, nb+1:end]); dims=2)))
+        background += dot(host_weights[at], bg_mse) / nb
+        roi += dot(host_weights[at], roi_mse) / nr
     end
     global_error, roi_error = sqrt((1-mass)*background+mass*roi), sqrt(roi)
     all(isfinite, (global_error, roi_error)) || error("Nonfinite dual-region deployed residual")
@@ -199,7 +205,7 @@ function _dual_region_build(A, P, roi, offsets;
     memory_fraction::Real=0.7, max_memory_bytes=nothing, max_seconds::Real=1800.0,
     chunk_size::Int=4096, seed::Int=1234, verbose::Bool=false,
     deploy_spatial=_dual_region_dense_spatial, spatial_bytes_per_entry::Int=8,
-    spatial_scale_block::Int=0,
+    spatial_scale_block::Int=0, managed_projection::Bool=false,
     retain_indices::Bool=false,
 )
     isfinite(epsilon_H) && 0 < epsilon_H < 1 || throw(ArgumentError("epsilon_H must lie in (0,1)"))
@@ -269,6 +275,22 @@ function _dual_region_build(A, P, roi, offsets;
         append!(training_rows, selected)
         return selected
     end
+    function deploy(candidate)
+        host_bytes = memory.host_budget
+        if managed_projection
+            host_bytes -= Int(input_bytes) + sizeof(ComplexF32)*size(A,1)*candidate.rank
+        end
+        try
+            host_bytes > 0 || throw(DualRegionProjectionBudgetError("no host budget remains for spatial projection"))
+            return measure(:deployment, () -> _dual_region_deploy(A, P, candidate;
+                chunk_size, memory_budget_bytes=host_bytes, deploy_spatial))
+        catch err
+            err isa DualRegionProjectionBudgetError || rethrow()
+            push!(attempts, (tier=candidate.tier, action=:memory_budget, stage=:spatial_projection,
+                message=sprint(showerror, err), elapsed_s=elapsed()))
+            return nothing
+        end
+    end
     for (lev, scheduled) in enumerate(tiers)
         if elapsed() >= max_seconds
             failure_reason = :time_budget
@@ -283,7 +305,7 @@ function _dual_region_build(A, P, roi, offsets;
         # Search workspaces are admitted before fitting. Full-factor storage is
         # checked separately against the rank actually selected by development.
         estimate = _dual_region_memory_estimate(A, P, tier, populations;
-            chunk_size, spatial_bytes_per_entry, spatial_scale_block, deployment_rank=0)
+            chunk_size, spatial_bytes_per_entry, spatial_scale_block, managed_projection, deployment_rank=0)
         if estimate.host_bytes > memory.host_budget || estimate.backend_bytes > memory.backend_budget
             push!(attempts, (; tier=lev, budgets=tier, action=:memory_budget,
                 estimate, elapsed_s=elapsed()))
@@ -332,14 +354,20 @@ function _dual_region_build(A, P, roi, offsets;
         if !isnothing(selected) || lev == length(tiers)
             candidate = isnothing(selected) ? best : selected
             deployment_estimate = _dual_region_memory_estimate(A, P, candidate.budgets, populations;
-                chunk_size, spatial_bytes_per_entry, spatial_scale_block, deployment_rank=candidate.rank)
+                chunk_size, spatial_bytes_per_entry, spatial_scale_block, managed_projection, deployment_rank=candidate.rank)
             if deployment_estimate.host_bytes > memory.host_budget || deployment_estimate.backend_bytes > memory.backend_budget
                 push!(attempts, merge(record, (; action=:memory_budget, deployment_estimate)))
                 failure_reason = :memory_budget
                 break
             end
-            deployed = measure(:deployment, () -> _dual_region_deploy(A, P, candidate;
-                chunk_size, memory_budget_bytes=memory.host_budget, deploy_spatial))
+            isnothing(deployed) || _dual_region_projection_free_storage!(deployed.S)
+            deployed = deploy(candidate)
+            if isnothing(deployed)
+                deployed_candidate = nothing
+                post_development = nothing
+                failure_reason = :memory_budget
+                break
+            end
             deployed_candidate = candidate
             post_development = measure(:post_deployment_development,
                 () -> [_dual_region_panel_error(A, P, deployed, panel, mass; chunk_size) for panel in panels])
@@ -358,16 +386,19 @@ function _dual_region_build(A, P, roi, offsets;
     end
     # If a later resource check stopped expansion, preserve the best completed
     # candidate. The estimate must admit its real selected rank before deploy.
-    if isnothing(deployed) && !isnothing(best)
+    if isnothing(deployed) && !isnothing(best) && !any(a -> get(a, :stage, nothing) === :spatial_projection, attempts)
         selected_tier = best.budgets
         estimate = _dual_region_memory_estimate(A, P, selected_tier,
-            populations; chunk_size, spatial_bytes_per_entry, spatial_scale_block, deployment_rank=best.rank)
+            populations; chunk_size, spatial_bytes_per_entry, spatial_scale_block, managed_projection, deployment_rank=best.rank)
         if elapsed() < max_seconds && estimate.host_bytes <= memory.host_budget && estimate.backend_bytes <= memory.backend_budget
-            deployed = measure(:deployment, () -> _dual_region_deploy(A, P, best;
-                chunk_size, memory_budget_bytes=memory.host_budget, deploy_spatial))
-            deployed_candidate = best
-            post_development = measure(:post_deployment_development,
-                () -> [_dual_region_panel_error(A, P, deployed, panel, mass; chunk_size) for panel in panels])
+            deployed = deploy(best)
+            if isnothing(deployed)
+                failure_reason = :memory_budget
+            else
+                deployed_candidate = best
+                post_development = measure(:post_deployment_development,
+                    () -> [_dual_region_panel_error(A, P, deployed, panel, mass; chunk_size) for panel in panels])
+            end
         end
     end
     independence = _dual_region_disjoint(design, phys, training_rows; retain_indices)
@@ -429,7 +460,8 @@ function joint_dual_region_spatial_basis(
     times::AbstractMatrix{T}, fieldmap::AbstractVector{T},
     bf::AbstractMatrix{T}, kspha_err::AbstractArray{T,3};
     epsilon_H::Real, rank_max=nothing, arrayType::Type{<:AbstractArray}=Array,
-    gpus::Vector{Int}=[0], roi_indices=nothing, spatial_storage::Symbol=:dense, kwargs...,
+    gpus::Vector{Int}=[0], roi_indices=nothing, spatial_storage::Symbol=:dense,
+    host_master::Bool=false, kwargs...,
 ) where T<:AbstractFloat
     isfinite(epsilon_H) && 0 < epsilon_H < 1 || throw(ArgumentError("epsilon_H must lie in (0,1)"))
     _dual_region_tiers(; rank_max, max_extra_tiers=get(kwargs, :max_extra_tiers, 1))
@@ -446,7 +478,8 @@ function joint_dual_region_spatial_basis(
     length(roi) >= 5 && nv-length(roi) >= 5 && length(unique(roi)) == length(roi) && all(v -> 1 <= v <= nv, roi) ||
         throw(ArgumentError("ROI must contain unique masked voxel ordinals with at least five ROI and five background sites"))
     if arrayType === CuArray
-        !isempty(gpus) || throw(ArgumentError("a primary GPU is required"))
+        !isempty(gpus) && allunique(gpus) && all(>=(0), gpus) ||
+            throw(ArgumentError("gpus must contain distinct, nonnegative device IDs"))
         CUDA.device!(first(gpus))
     end
     # Avoid both the full feature copies and host-to-device transfer when even
@@ -469,7 +502,23 @@ function joint_dual_region_spatial_basis(
     arrayType === CuArray && ((A, P) = (CuArray(A), CuArray(P)))
     offsets = collect(1:nSam:nSam*nDyn+1)
     packed = spatial_storage === :packed24
+    sharded = arrayType === CuArray && length(gpus) > 1
+    project = if sharded
+        # Rank-sharded CG uses host masters; other CG backends keep factors on
+        # the primary GPU. Leave room there for the final temporal factor.
+        function (P, Acal, co; chunk_size, memory_budget_bytes)
+            primary_budget = min(floor(Int, memory_fraction * CUDA.free_memory()),
+                something(max_memory_bytes, typemax(Int)))
+            qbytes = sizeof(Complex{T})*size(A, 1)*size(co, 2)
+            _dual_region_parallel_spatial(P, Acal, co; gpus, storage=spatial_storage,
+                assembly=host_master ? :host : :auto, chunk_size, memory_budget_bytes,
+                memory_fraction, device_memory_bytes=max_memory_bytes,
+                primary_memory_bytes=max(0, primary_budget - (host_master ? 0 : qbytes)))
+        end
+    else
+        packed ? _dual_region_packed_spatial : _dual_region_dense_spatial
+    end
     return _dual_region_build(A, P, roi, offsets; epsilon_H, rank_max,
-        deploy_spatial=packed ? _dual_region_packed_spatial : _dual_region_dense_spatial,
+        managed_projection=sharded, deploy_spatial=project,
         spatial_bytes_per_entry=packed ? 6 : 8, spatial_scale_block=packed ? 32 : 0, kwargs...)
 end

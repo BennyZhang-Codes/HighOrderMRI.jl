@@ -126,3 +126,15 @@ if CUDA.functional() && get(ENV, "HIGHORDERMRI_TEST_DUAL_REGION_EXTENSION", "fal
         @test max(result.mask_error, result.roi_error) < 0.008
     end
 end
+
+@testset "Spatial projection budget is reported before independent audit" begin
+    rng = Random.Xoshiro(37)
+    A, P = rand(rng, 96, 2) .* 0.01, rand(rng, 80, 2)
+    refuse(args...; kwargs...) = throw(HighOrderMRI.DualRegionProjectionBudgetError("projection exceeds the worker budget"))
+    result = HighOrderMRI._dual_region_build(A, P, collect(1:24), [1,49,97];
+        epsilon_H=0.05, deploy_spatial=refuse, managed_projection=true)
+    @test result.failure_reason === :memory_budget
+    @test result.S === nothing && result.q === nothing
+    @test result.external_audit_status === :not_evaluated
+    @test count(a -> get(a, :stage, nothing) === :spatial_projection, result.attempts) == 1
+end

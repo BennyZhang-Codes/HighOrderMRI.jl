@@ -846,7 +846,8 @@ function HighOrderLowRankOp(
             all(k -> k in allowed, keys(adaptive_options)) ||
                 throw(ArgumentError("Unsupported dual-region adaptive_options. Supported keywords: $allowed"))
             result = joint_dual_region_spatial_basis(times_host, fieldmap_host, bf_err_host, kspha_err_host;
-                epsilon_H, arrayType, gpus, rank_max=rank_cap, chunk_size=rsvd_chunk, adaptive_options...)
+                epsilon_H, arrayType, gpus, host_master=normal_distribution === :rank,
+                rank_max=rank_cap, seed=rsvd_seed, verbose, chunk_size=rsvd_chunk, adaptive_options...)
         else
             result = joint_adaptive_spatial_basis(times_host, fieldmap_host, bf_err_host, kspha_err_host;
                 epsilon_H, arrayType, rank_max=effective_shared_rank_max,
@@ -855,18 +856,21 @@ function HighOrderLowRankOp(
         joint_report = (; (k => v for (k, v) in pairs(result) if k ∉ (:q, :S))...)
         isnothing(joint_basis_report) || (joint_basis_report[] = joint_report)
         if result.construction_status !== :computed
-            dual_region && error("Dual-region basis construction failed: $(result.failure_reason)")
+            if dual_region
+                isnothing(result.S) || _dual_region_projection_free_storage!(result.S)
+                error("Dual-region basis construction failed: $(result.failure_reason)")
+            end
             error("Adaptive basis budget exhausted: $(result.failure_reason)")
         end
         q_host = eltype(result.q) === Complex{T} ? result.q : Complex{T}.(result.q)
         q = normal_distribution === :rank ? q_host : arrayType(q_host)
+        target = normal_distribution === :rank ? Array : arrayType
         if result.S isa PackedSpatialBasis
             stored = _packed_spatial_as_type(T, result.S)
-            target = normal_distribution === :rank ? Array : arrayType
             basis = stored.payload isa target ? stored : _packed_spatial_to_backend(stored, target)
         else
             stored = eltype(result.S) === Complex{T} ? result.S : Complex{T}.(result.S)
-            basis = normal_distribution === :rank || stored isa arrayType ? stored : arrayType(stored)
+            basis = stored isa target ? stored : target(stored)
         end
         shared_rank = result.rank
         shared_errors = dual_region ? [result.mask_error, result.roi_error] : [sqrt(result.checks.a2[shared_rank])]
