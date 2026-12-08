@@ -104,8 +104,11 @@ actual projection devices, assembly location and factor size.
 ## Weighted CUR policy
 
 Set `policy=:weighted_cur` to construct the basis from a weighted phase
-intersection. The fit uses the deployed ComplexF32 time factor. Use
+intersection instead of the snapshot parent used by Dual Region. The fit
+uses the deployed ComplexF32 time factor. Use
 `adaptive_options=(; fixed_rank=...)` for a specified rank or leave it unset
 to select rank on the development panel. The actual dense or Packed24 factors
-are then checked on reserved time and spatial indices.
+are then checked on reserved time and spatial indices. The default
+`roi_weight=0.25` adds mass to the ROI in the cross. Using `roi_weight=0.0`
+keeps the population sampling correction and both audit regions.
 [Weighted CUR parameters and examples](/guide/weighted-cur)

@@ -87,6 +87,16 @@ pages = [
         end
     end
 end
+if isfile(joinpath(site, "src", "guide", "weighted-cur.md"))
+    @testset "Weighted CUR guide and demo" begin
+        mod = run_blocks("guide/weighted-cur.md")
+        @test mod.adaptive.fixed_rank === nothing
+        @test mod.fixed.rank == mod.fixed.fixed_rank == 5
+        @test mod.adaptive.independent_audit_pass && mod.fixed.independent_audit_pass
+        _, equal = Base.invokelatest(mod.weighted_cur_example, "cpu", [0]; roi_weight=0.0)
+        @test equal.rank == mod.fixed.rank && equal.independent_audit_pass
+    end
+end
 # Native plotting libraries own finalizers. Keep their objects out of the process
 # that subsequently compiles and executes threaded numerical examples.
 @testset "Plotting child process" begin

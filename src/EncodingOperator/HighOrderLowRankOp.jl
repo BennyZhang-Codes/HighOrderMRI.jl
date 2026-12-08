@@ -315,8 +315,13 @@ With `policy=:weighted_cur`, the residual phase basis uses a weighted CUR
 intersection and a weighted least-squares fit from the rounded temporal
 factor. Use `adaptive_options=(; fixed_rank=R)` for a fixed rank or leave it
 unset for adaptive selection. `shared_rank_max` is a hard cap in both modes.
-The independent sampled mask and ROI errors must each meet `epsilon_H`.
-See the Weighted CUR guide for construction options and report fields.
+This policy requires Float32 physical inputs and supports dense ComplexF32
+and Packed24 factors. The additional ROI mass in the weighted cross defaults
+to `adaptive_options.roi_weight=0.25`. A value of zero retains population
+sampling correction and the same independent mask and ROI checks. Both sampled
+relative complex phase errors must meet `epsilon_H`. Read `joint_basis_report[]`
+after a construction failure. See the Weighted CUR guide for report fields
+and for the distinction between construction and solver memory.
 
 The Per-readout strategy and its `joint_*` sampling controls remain available
 with their existing per-readout validation semantics.

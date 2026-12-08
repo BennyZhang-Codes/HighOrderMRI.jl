@@ -1,6 +1,6 @@
 using HighOrderMRI, CUDA, LinearAlgebra, Random, LinearOperatorCollection
 
-function weighted_cur_example(mode, gpus)
+function weighted_cur_example(mode, gpus; roi_weight=0.25)
     mode in ("cpu", "single", "channel", "rank") ||
         throw(ArgumentError("Choose cpu, single, channel, or rank"))
     mode == "cpu" || CUDA.device!(first(gpus))
@@ -27,14 +27,15 @@ function weighted_cur_example(mode, gpus)
     mask[1] = mask[end] = false
     image = array_type(randn(rng, ComplexF32, length(mask)))
 
-    for (name, fixed_rank, spatial_storage) in (("adaptive dense", nothing, :dense), ("fixed Packed24", 5, :packed24))
+    configurations = (("adaptive dense", nothing, :dense), ("fixed Packed24", 5, :packed24))
+    return map(configurations) do (name, fixed_rank, spatial_storage)
         report = Ref{Any}()
         op = HighOrderLowRankOp(grid, kspha, times; fieldmap, csm, mask,
             method=:direct_shared, strategy=:global, policy=:weighted_cur,
             epsilon_H=0.01, shared_rank_max=8, joint_basis_report=report,
             arrayType=array_type, gpus, normal_distribution=distribution,
             adaptive_options=(; time_samples=48, space_samples=56, fixed_rank,
-                spatial_storage, roi_fraction=0.2))
+                spatial_storage, roi_fraction=0.2, roi_weight))
         try
             predicted = op * image
             weights = array_type(repeat(range(0.5f0, 1f0; length=nSam*nDyn), nCha))
@@ -45,13 +46,16 @@ function weighted_cur_example(mode, gpus)
             @assert report[].independent_audit_pass
             println(name, "  rank=", report[].rank, "  mask=", report[].mask_error,
                 "  ROI=", report[].roi_error, "  predicted norm=", norm(predicted))
+            return report[]
         finally
             close(op)
         end
     end
-    return nothing
 end
 
-mode = get(ARGS, 1, "cpu")
-gpus = parse.(Int, split(get(ARGS, 2, "0"), ','))
-weighted_cur_example(mode, gpus)
+if abspath(PROGRAM_FILE) == @__FILE__
+    mode = get(ARGS, 1, "cpu")
+    gpus = parse.(Int, split(get(ARGS, 2, "0"), ','))
+    roi_weight = parse(Float64, get(ARGS, 3, "0.25"))
+    weighted_cur_example(mode, gpus; roi_weight)
+end

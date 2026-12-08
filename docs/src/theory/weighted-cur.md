@@ -23,6 +23,14 @@ weights by $1+\lambda_O$ yields the normalized mixture of the original mask
 and conditional ROI populations. The implementation keeps the common
 scale used to reproduce the archived rounded factors.
 
+For `roi_weight` $\lambda_O$ and sampled counts $n_{\mathrm{bg}}$ and
+$n_{\mathrm{ROI}}$, each background anchor represents
+$(1-p)/n_{\mathrm{bg}}$ and each ROI anchor represents
+$(p+\lambda_O)/n_{\mathrm{ROI}}$. The default is $\lambda_O=0.25$.
+At $\lambda_O=0$ this is Rounded CUR for the original masked population.
+The correction for stratified sampling remains, and the whole-mask and ROI
+audits retain their independent acceptance thresholds.
+
 With positive square roots on the weight diagonals,
 
 $$
