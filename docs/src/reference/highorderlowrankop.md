@@ -199,6 +199,7 @@ provide another `backend` value. Loading the extension alone leaves
 |:--|:--|:--|
 | `method` | Build Per-readout, Incremental Shared or Direct Shared factors. | `:incremental_shared` |
 | `strategy` | Select Direct Shared's Per-readout or Global strategy. | `nothing`, selecting Per-readout for Direct Shared |
+| `policy` | Select the default, Dual Region, or [Weighted CUR](/guide/weighted-cur) under Direct Shared Global. | `nothing` |
 | `normal_distribution` | Assign the reconstruction work to devices. | `:single` |
 | `normal_method` | Evaluate completed factors with standard or batched kernels. | `:standard` |
 | `AbstractNFFTs.set_active_backend!` | Choose the NUFFT library. | Existing active backend. |

@@ -28,6 +28,9 @@ LowRank — HighOrderLowRankOp
 └── Direct Shared
     ├── Per-readout strategy
     └── Global strategy
+        ├── Default policy
+        ├── Dual Region
+        └── Weighted CUR
 ```
 
 - Expanded signal encoding with real solid-harmonic terms through third order

@@ -11,6 +11,7 @@ const jointPages = existsSync(new URL('../theory/joint-adaptive-low-rank.md', im
 const lowRankItems = [
   { text: unifiedOperators ? 'LowRank model & Incremental Shared' : 'Shared low-rank', link: '/theory/low-rank' },
   ...(jointPages ? [{ text: unifiedOperators ? 'Direct Shared theory' : 'Joint adaptive low-rank', link: '/theory/joint-adaptive-low-rank' }] : []),
+  ...(existsSync(new URL('../theory/weighted-cur.md', import.meta.url)) ? [{ text: 'Weighted CUR theory', link: '/theory/weighted-cur' }] : []),
 ]
 // Frozen releases retain the API pages belonging to their own code snapshot.
 const encodingItems = [
@@ -37,6 +38,7 @@ const lowRankGuideItems = [
   { text: 'Direct Shared', link: '/guide/direct-shared' },
   { text: 'Direct Shared: Per-readout', link: '/guide/direct-shared-per-readout' },
   { text: 'Direct Shared: Global', link: '/guide/direct-shared-global' },
+  ...(existsSync(new URL('../guide/weighted-cur.md', import.meta.url)) ? [{ text: 'Weighted CUR', link: '/guide/weighted-cur' }] : []),
 ]
 const apiMeta = JSON.parse(readFileSync(new URL('../../.generated/api/build-meta.json', import.meta.url), 'utf8'))
 const candidatePreview = apiMeta.preview === true

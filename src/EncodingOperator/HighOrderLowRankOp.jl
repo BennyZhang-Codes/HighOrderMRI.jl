@@ -311,6 +311,13 @@ and its high-|B0| region using independent samples of the deployed factors.
 An omitted `shared_rank_max` leaves rank selection to the tolerance and the
 resource budget. See the Global strategy guide for the expansion controls.
 
+With `policy=:weighted_cur`, the residual phase basis uses a weighted CUR
+intersection and a weighted least-squares fit from the rounded temporal
+factor. Use `adaptive_options=(; fixed_rank=R)` for a fixed rank or leave it
+unset for adaptive selection. `shared_rank_max` is a hard cap in both modes.
+The independent sampled mask and ROI errors must each meet `epsilon_H`.
+See the Weighted CUR guide for construction options and report fields.
+
 The Per-readout strategy and its `joint_*` sampling controls remain available
 with their existing per-readout validation semantics.
 

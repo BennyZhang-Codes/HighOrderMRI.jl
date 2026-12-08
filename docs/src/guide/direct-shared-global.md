@@ -100,3 +100,12 @@ first device, the workers write aligned tiles into host memory.
 mode columns for reconstruction. Single and channel-distributed execution
 require the full spatial factor on each encoding GPU. The report records the
 actual projection devices, assembly location and factor size.
+
+## Weighted CUR policy
+
+Set `policy=:weighted_cur` to construct the basis from a weighted phase
+intersection. The fit uses the deployed ComplexF32 time factor. Use
+`adaptive_options=(; fixed_rank=...)` for a specified rank or leave it unset
+to select rank on the development panel. The actual dense or Packed24 factors
+are then checked on reserved time and spatial indices.
+[Weighted CUR parameters and examples](/guide/weighted-cur)
