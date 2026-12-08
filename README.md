@@ -28,7 +28,14 @@ LowRank — HighOrderLowRankOp
 └── Direct Shared
     ├── Per-readout strategy
     └── Global strategy
+        ├── Default policy
+        ├── Dual Region
+        └── Weighted CUR
 ```
+
+Weighted CUR uses `method=:direct_shared, strategy=:global, policy=:weighted_cur`.
+It supports fixed and adaptive rank and keeps separate mask and ROI phase
+checks. [Construction options and runnable examples](https://bennyzhang-codes.github.io/HighOrderMRI.jl/dev/guide/weighted-cur)
 
 - Expanded signal encoding with real solid-harmonic terms through third order
   and optional concomitant-field phase terms.

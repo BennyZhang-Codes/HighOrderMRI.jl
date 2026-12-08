@@ -661,11 +661,8 @@ function multi_gpu_normal_prod!(
     end
 
     host_sum = state.host_outputs[1]
-    for i = 2:length(state.host_outputs)
-        host_part = state.host_outputs[i]
-        @inbounds @simd for v in eachindex(host_sum)
-            host_sum[v] += host_part[v]
-        end
+    if length(state.host_outputs) > 1
+        rank_shared_sum!(host_sum, state.host_outputs, length(host_sum))
     end
 
     copyto!(state.primary_sum, host_sum)

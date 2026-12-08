@@ -1,7 +1,6 @@
 @testset "rank-shared CPU reduction" begin
     rng = MersenneTwister(193)
-    for FT in (Float32,Float64), count in (1,5)
-        n = 1_000_003
+    for FT in (Float32,Float64), (count,n) in ((1,1_000_003),(2,1),(5,1_000_003))
         inputs = [randn(rng,Complex{FT},n+7) for _ in 1:count]
         reference = copy(first(inputs))
         for i in 2:count, p in 1:n

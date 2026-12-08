@@ -17,7 +17,10 @@ defaults and return layout.
 Use `method=:per_readout`, `:incremental_shared`, or `:direct_shared`.
 Direct Shared selects `strategy=:per_readout` (default for that method) or
 `:global`; Global additionally requires `epsilon_H`. Construction settings
-are independent of execution and storage. Use the
+are independent of execution and storage. The [Weighted CUR policy](/guide/weighted-cur)
+accepts Float32 physical inputs and supports `adaptive_options.fixed_rank`.
+`shared_rank_max` is a hard cap in either Weighted CUR rank mode.
+Use the
 [method guide](/guide/low-rank) for the implementation pages.
 :::
 
@@ -199,6 +202,7 @@ provide another `backend` value. Loading the extension alone leaves
 |:--|:--|:--|
 | `method` | Build Per-readout, Incremental Shared or Direct Shared factors. | `:incremental_shared` |
 | `strategy` | Select Direct Shared's Per-readout or Global strategy. | `nothing`, selecting Per-readout for Direct Shared |
+| `policy` | Select `nothing`, `:dual_region`, or [`:weighted_cur`](/guide/weighted-cur) under Direct Shared Global. | `nothing` |
 | `normal_distribution` | Assign the reconstruction work to devices. | `:single` |
 | `normal_method` | Evaluate completed factors with standard or batched kernels. | `:standard` |
 | `AbstractNFFTs.set_active_backend!` | Choose the NUFFT library. | Existing active backend. |

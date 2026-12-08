@@ -1,9 +1,9 @@
 # Direct Shared LowRank
 
-Direct Shared constructs a common spatial parent directly from representative
-residual phase snapshots across readouts, then fits temporal coefficients.
-It does not first construct and merge local per-readout rSVD factors.
-The historical implementation name is Joint.
+Direct Shared constructs residual phase factors shared across readouts. The
+snapshot-based policies start from a common spatial parent. Weighted CUR
+starts from a sampled phase intersection and fits the spatial factors from
+the rounded temporal factor.
 
 **Direct refers to shared-basis construction.** It does not mean an explicit
 phase summation, the Explicit CUDA `backend=:direct`, or a full-matrix exact SVD.
@@ -11,12 +11,13 @@ phase summation, the Explicit CUDA `backend=:direct`, or a full-matrix exact SVD
 | Strategy | Ordering and construction | Rank acceptance |
 |:--|:--|:--|
 | [Per-readout](/guide/direct-shared-per-readout) | Snapshot prefixes; all-time fitting after rank selection | Sampled per-readout checks, then post-selection audit |
-| [Global](/guide/direct-shared-global) | Fit all time rows to a parent; blocked FP64 QR/SVD rotates and recompresses its coefficients | Paired global residual checks and bounded expansion |
+| [Global, default](/guide/direct-shared-global) | Fit all time rows to a parent, then rotate and recompress its coefficients with blocked FP64 QR/SVD | Paired global residual checks and bounded expansion |
+| [Global, Dual Region](/guide/direct-shared-global#dual-region-policy) | Build a phase-geometry snapshot parent within a bounded resource schedule | Separate mask and ROI checks |
+| [Global, Weighted CUR](/guide/weighted-cur) | Decompose a weighted phase intersection and refit coefficients after time-factor rounding | Fixed or adaptive rank, then independent mask and ROI checks |
 
-The strategies share phase features, phase-geometry snapshot selection,
-spatial snapshot construction, fitting-point selection, FP64 QR coefficient
-maps and coefficient evaluation. Their fitting pools and rank orderings remain
-distinct. They differ in construction as well as acceptance.
+The policies share the physical residual phase model and the low-rank
+reconstruction executors. Their dictionaries, fits and acceptance rules
+depend on the selected policy.
 
 ```julia
 op = HighOrderLowRankOp(grid, kspha, times;

@@ -138,3 +138,34 @@ end
     @test result.external_audit_status === :not_evaluated
     @test count(a -> get(a, :stage, nothing) === :spatial_projection, result.attempts) == 1
 end
+
+if CUDA.functional()
+    @testset "Chunked temporal factor on CUDA" begin
+        rng = Xoshiro(9714)
+        for T in (Float32, Float64)
+            A, P = CuArray(randn(rng, T, 23, 4)), CuArray(randn(rng, T, 13, 4))
+            J = [9, 4, 11, 6, 2]
+            L = CuArray(randn(rng, ComplexF64, length(J), 3))
+            for U in (Int[], [7, 3])
+                rotation = CuArray(randn(rng, ComplexF64, size(L, 2) + length(U), 3))
+                candidate = (; Jidx=J, L, U, rotation, rank=2)
+                for chunk_size in (7, 32)
+                    q = HighOrderMRI._dual_region_full_q(A, P, candidate; chunk_size)
+                    @test q isa Matrix{ComplexF32}
+                    expected = mapreduce(vcat, 1:chunk_size:size(A, 1)) do lo
+                        rows = lo:min(lo + chunk_size - 1, size(A, 1))
+                        Array(HighOrderMRI._dual_region_evaluate(A, P, candidate, rows, candidate.rank))
+                    end
+                    @test q ≈ expected rtol=2eps(Float32)
+                end
+            end
+        end
+
+        # These two parent columns agree only after rounding to ComplexF32.
+        A = CUDA.zeros(Float64, 5, 1)
+        P = CUDA.zeros(Float64, 1, 1)
+        candidate = (; Jidx=[1], L=CuArray(ComplexF64[1 1+2.0^-25]), U=Int[],
+            rotation=CuArray(reshape(ComplexF64[1, -1], 2, 1)), rank=1)
+        @test all(iszero, HighOrderMRI._dual_region_full_q(A, P, candidate; chunk_size=2))
+    end
+end

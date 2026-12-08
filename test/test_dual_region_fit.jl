@@ -1,5 +1,6 @@
 using Test
 using LinearAlgebra
+using Random: Xoshiro
 using CUDA
 using HighOrderMRI
 
@@ -90,8 +91,8 @@ function test_dual_region_screen_backend(array_type)
     panels = [
         (; rows=collect(2:4:94), voxels=vcat(collect(2:3:56), collect(58:3:84)),
             nb=19, weights=array_type(fill(1 / 24, 24))),
-        (; rows=collect(4:4:96), voxels=vcat(collect(1:3:55), collect(57:3:84)),
-            nb=19, weights=array_type(fill(1 / 24, 24))),
+        (; rows=collect(4:4:92), voxels=vcat(collect(1:4:55), collect(57:3:84)),
+            nb=14, weights=array_type(collect(1:23) ./ sum(1:23))),
     ]
     # Exact physical columns create a nested time basis without reusing the
     # production dictionary or coefficient map in the independent reference.
@@ -110,15 +111,27 @@ function test_dual_region_screen_backend(array_type)
         @test ideal !== nothing
         @test Set(record.rank for record in records) == Set((1, 4, 8))
         @test choice.worst == minimum(record.worst for record in records)
-        for record in records
-            reference = map(panels) do panel
-                coefficients = pinv(basis[calibration, 1:record.rank]; rtol=1e-10) *
-                    all_truth[calibration, panel.voxels]
-                residual = basis[panel.rows, 1:record.rank] * coefficients -
+        reference = map(1:8) do rank
+            fit = pinv(basis[calibration, 1:rank]; rtol=1e-10)
+            map(panels) do panel
+                coefficients = fit * all_truth[calibration, panel.voxels]
+                residual = basis[panel.rows, 1:rank] * coefficients -
                     all_truth[panel.rows, panel.voxels]
                 dual_region_reference_error(residual, Array(panel.weights), panel.nb, d.mass)
             end
-            @test reduce(vcat, record.errors) ≈ reduce(vcat, reference) rtol=2e-5 atol=2e-10
+        end
+        # Ranks five and six fail before seven passes. Reusing a refinement
+        # buffer must preserve the scores for every intervening rank.
+        worst = [maximum(maximum, scores) for scores in reference]
+        threshold = (worst[6] + worst[7]) / 2
+        refined, refinement, refined_ideal = f._dual_region_screen(d.A, d.P, qc, qval,
+            calibration, panels, d.mass, threshold / 0.82, 8)
+        @test refined.rank == 7
+        @test refined.worst ≈ worst[7] rtol=2e-5
+        @test [record.rank for record in refinement] == [1, 4, 5, 6, 7, 8]
+        @test refined_ideal === nothing
+        for record in Iterators.flatten((records, refinement))
+            @test reduce(vcat, record.errors) ≈ reduce(vcat, reference[record.rank]) rtol=2e-5 atol=2e-10
         end
         for (panel, score) in zip(panels, ideal)
             root_weights = sqrt.(Array(panel.weights))
@@ -130,25 +143,6 @@ function test_dual_region_screen_backend(array_type)
             @test score ≈ expected rtol=2e-5 atol=2e-10
         end
     end
-
-    # Choose a tolerance whose first passing coarse rank is four, then prove
-    # refinement checks the skipped ranks against independent prefix fits.
-    direct = map(1:8) do rank
-        maximum(map(panels) do panel
-            prediction = q[panel.rows, 1:rank] * pinv(q[calibration, 1:rank]; rtol=1e-10) *
-                all_truth[calibration, panel.voxels]
-            maximum(dual_region_reference_error(prediction - all_truth[panel.rows, panel.voxels],
-                Array(panel.weights), panel.nb, d.mass))
-        end)
-    end
-    threshold = (direct[1] + direct[4]) / 2
-    choice, records, ideal = f._dual_region_screen(d.A, d.P, array_type(q[calibration, :]),
-        [array_type(q[panel.rows, :]) for panel in panels], calibration, panels,
-        d.mass, threshold / 0.82, 8)
-    @test choice.rank == findfirst(<(threshold), direct)
-    @test choice.worst ≈ direct[choice.rank] rtol=2e-6
-    @test ideal === nothing
-    @test issorted([record.rank for record in records])
 end
 
 @testset "Dual-region physical fit" begin
@@ -187,6 +181,30 @@ end
         @testset "CUDA" begin
             test_dual_region_fit_backend(CuArray)
             test_dual_region_screen_backend(CuArray)
+        end
+        @testset "Ordered residual pivots" begin
+            rng = Xoshiro(7183)
+            A, P = randn(rng, 64, 4), randn(rng, 60, 4)
+            rows, J = collect(1:64), [2, 17, 31, 8, 21, 4]
+            L = randn(rng, ComplexF64, length(J), 4)
+            rot = (; ids=vcat(2:2:60, 1:2:59), nb=30, nr=30)
+            weights = vcat(fill(0.42 / rot.nb, rot.nb), fill(0.58 / rot.nr, rot.nr))
+            truth = cis.(2π .* (A * transpose(P)))
+            H = truth[:, rot.ids]
+            span = ComplexF64.(ComplexF32.(truth[:, J] * L))
+            expected = Int[]
+            # Rebuild the orthogonal projector after every pick, including both
+            # eighth-iteration norm refreshes of the incremental GPU update.
+            for _ in 1:20
+                Q = Matrix(qr(span).Q)
+                scores = weights .* vec(sum(abs2, H - Q * (Q' * H); dims=1))
+                pivot = rot.ids[argmax(scores)]
+                push!(expected, pivot)
+                span = hcat(span, @view truth[:, pivot])
+            end
+            args = (CuArray(A), CuArray(P), J, CuArray(L), rows, rot, 20)
+            @test HighOrderMRI._dual_region_extra_voxels(args...) == expected
+            @test HighOrderMRI._dual_region_extra_voxels(args...; reuse_outer_product=true) == expected
         end
     end
 end

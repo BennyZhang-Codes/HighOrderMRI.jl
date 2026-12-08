@@ -3,6 +3,12 @@ using LinearAlgebra
 using Random
 using CUDA
 
+@testset "Ascending masked voxel complement" begin
+    for excluded in (Int[], [1], [12], [1, 2, 6, 7, 12], [9, 2, 9, 1, 6], 1:12)
+        @test HighOrderMRI._dual_region_available_voxels(12, excluded) == setdiff(1:12, excluded)
+    end
+end
+
 @testset "Dec4 prospective sampling matches frozen draws" begin
     # These ordinals come directly from the archived design.py (converted once
     # from zero-based to one-based labels), including a short skipped readout.
