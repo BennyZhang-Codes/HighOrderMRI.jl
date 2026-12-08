@@ -57,7 +57,8 @@ function _weighted_cur_development(A, P, sample, Pj, panels)
     return map(panels) do panel
         Apanel, Ppanel = A[panel.rows, :], P[panel.voxels, :]
         return (; panel, truth=_dual_region_phase(Apanel, Ppanel),
-            columns=_dual_region_phase(Apanel, Pj), rows=_dual_region_phase(Acal, Ppanel))
+            columns=_dual_region_phase(Apanel, Pj), rows=_dual_region_phase(Acal, Ppanel),
+            squared=Vector{Float64}(undef, length(panel.rows)*length(panel.voxels)))
     end
 end
 
@@ -65,8 +66,8 @@ function _weighted_cur_development_error(cache, L, co, mass)
     return map(cache) do c
         q = ComplexF32.(c.columns * L)
         s = ComplexF32.(adjoint(c.rows) * co)
-        residual = ComplexF64.(q) * adjoint(ComplexF64.(s)) - c.truth
-        mask, roi = _dual_region_error(residual, c.panel.weights, c.panel.nb, mass)
+        prediction = ComplexF64.(q) * adjoint(ComplexF64.(s))
+        mask, roi = _dual_region_prediction_error!(c.squared, prediction, c.truth, c.panel, mass)
         return (; mask, roi)
     end
 end
