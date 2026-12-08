@@ -64,8 +64,13 @@ function _packed_spatial_allocate(::Type{T}, nvox::Integer, rank::Integer,
     nvox >= 0 && rank >= 0 || throw(ArgumentError("packed dimensions must be nonnegative"))
     bytes = Base.checked_mul(Base.checked_mul(Int(nvox), Int(rank)), 6)
     payload = array_type{UInt8}(undef, bytes)
-    scales = array_type{Float32}(undef, cld(nvox, 32), rank)
-    return PackedSpatialBasis{T}(payload, scales, nvox, rank)
+    try
+        scales = array_type{Float32}(undef, cld(nvox, 32), rank)
+        return PackedSpatialBasis{T}(payload, scales, nvox, rank)
+    catch
+        payload isa CuArray && CUDA.unsafe_free!(payload)
+        rethrow()
+    end
 end
 
 """Copy packed ownership to the requested backend without decoding any values."""
@@ -246,27 +251,55 @@ function _dual_region_projection_workspace(P, Acal, co, rows::Integer)
     size(P, 2) == size(Acal, 2) || throw(DimensionMismatch("projection feature dimensions"))
     size(Acal, 1) == size(co, 1) || throw(DimensionMismatch("projection calibration dimensions"))
     backend = _packed_spatial_is_cuda(P) ? CuArray : Array
-    calibration = backend === CuArray ?
-        (_packed_spatial_is_cuda(Acal) ? Float64.(Acal) : CuArray(convert(Matrix{Float64}, Acal))) : Float64.(Acal)
-    coefficients = backend === CuArray ?
-        (_packed_spatial_is_cuda(co) ? ComplexF64.(co) : CuArray(convert(Matrix{ComplexF64}, co))) : ComplexF64.(co)
-    return (; p=backend{Float64}(undef, rows, size(P, 2)),
-        θ=backend{Float64}(undef, rows, size(Acal, 1)),
-        h=backend{ComplexF64}(undef, rows, size(Acal, 1)),
-        z=backend{ComplexF64}(undef, rows, size(co, 2)),
-        tile=backend{ComplexF32}(undef, rows, size(co, 2)),
-        Acal=calibration, co=coefficients)
+    owned = backend === CuArray ? CuArray[] : nothing
+    function remember(array)
+        isnothing(owned) || push!(owned, array)
+        return array
+    end
+    try
+        calibration = remember(backend === CuArray ?
+            (_packed_spatial_is_cuda(Acal) ? Float64.(Acal) : CuArray(convert(Matrix{Float64}, Acal))) : Float64.(Acal))
+        coefficients = remember(backend === CuArray ?
+            (_packed_spatial_is_cuda(co) ? ComplexF64.(co) : CuArray(convert(Matrix{ComplexF64}, co))) : ComplexF64.(co))
+        return (; p=remember(backend{Float64}(undef, rows, size(P, 2))),
+            θ=remember(backend{Float64}(undef, rows, size(Acal, 1))),
+            h=remember(backend{ComplexF64}(undef, rows, size(Acal, 1))),
+            z=remember(backend{ComplexF64}(undef, rows, size(co, 2))),
+            tile=remember(backend{ComplexF32}(undef, rows, size(co, 2))),
+            Acal=calibration, co=coefficients)
+    catch
+        isnothing(owned) || foreach(CUDA.unsafe_free!, owned)
+        rethrow()
+    end
+end
+
+function _dual_region_copy_projection_rows!(destination, source, rows)
+    if rows == size(destination, 1) == size(source, 1)
+        copyto!(destination, source)
+    else
+        for column in axes(destination, 2)
+            destination_start = 1+(column-1)*size(destination, 1)
+            source_start = 1+(column-1)*size(source, 1)
+            copyto!(destination, destination_start, source, source_start, rows)
+        end
+    end
+    return nothing
 end
 
 """Project `phase(-Ptile,Acal)*co` into reusable storage; return its FP32 tile."""
-function _dual_region_project_tile!(workspace, Ptile)
+function _dual_region_project_tile!(workspace, Ptile; host_features=nothing)
     n = size(Ptile, 1)
     n <= size(workspace.p, 1) || throw(DimensionMismatch("projection tile exceeds workspace"))
     p, θ = @view(workspace.p[1:n, :]), @view(workspace.θ[1:n, :])
     h, z = @view(workspace.h[1:n, :]), @view(workspace.z[1:n, :])
     tile = @view workspace.tile[1:n, :]
     if workspace.p isa CuArray && !_packed_spatial_is_cuda(Ptile)
-        copyto!(p, Float64.(Ptile))
+        if isnothing(host_features)
+            copyto!(p, Float64.(Ptile))
+        else
+            @views host_features[1:n, :] .= Ptile
+            _dual_region_copy_projection_rows!(workspace.p, host_features, n)
+        end
         p .*= -1
     else
         p .= .-Float64.(Ptile)

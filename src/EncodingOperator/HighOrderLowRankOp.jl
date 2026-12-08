@@ -631,10 +631,12 @@ function HighOrderLowRankOp(
     use_joint_basis = method === :direct_shared
     use_joint_adaptive_basis = use_joint_basis && strategy === :global
     if policy !== nothing
-        use_joint_adaptive_basis && policy === :dual_region ||
-            throw(ArgumentError("policy=:dual_region requires method=:direct_shared, strategy=:global"))
+        use_joint_adaptive_basis && policy in (:dual_region, :weighted_cur) ||
+            throw(ArgumentError("policy must be :dual_region or :weighted_cur and requires method=:direct_shared, strategy=:global"))
     end
     dual_region = policy === :dual_region
+    weighted_cur = policy === :weighted_cur
+    region_weighted = dual_region || weighted_cur
     rank_cap = isnothing(shared_rank_max) && !dual_region ? 128 : shared_rank_max
 
     nX, nY, nZ = grid.nX, grid.nY, grid.nZ
@@ -695,12 +697,21 @@ function HighOrderLowRankOp(
         isnothing(joint_basis_report) || (joint_basis_report[] = (
             construction_status=:not_computed, empirical_status=:not_evaluated,
             certification_status=:not_requested, external_audit_status=:not_requested,
-            error_metric=dual_region ? :dual_region_relative_frobenius : :global_relative_frobenius, failure_reason=:not_completed, rank=0))
+            error_metric=region_weighted ? :dual_region_relative_frobenius : :global_relative_frobenius, failure_reason=:not_completed, rank=0))
         isnothing(epsilon_H) && throw(ArgumentError("Direct Shared Global requires epsilon_H"))
         isfinite(epsilon_H) && 0 < epsilon_H < 1 || throw(ArgumentError("epsilon_H must lie in (0,1)"))
         isnothing(joint_roi_tol) || throw(ArgumentError("Direct Shared Global uses global H error, not joint_roi_tol"))
         any(k -> k in (:epsilon_H, :arrayType, :seed, :chunk_size, :rank_max), keys(adaptive_options)) &&
             throw(ArgumentError("Use the constructor keywords for epsilon_H, arrayType, rsvd_seed, rsvd_chunk and shared_rank_max"))
+        if weighted_cur
+            T === Float32 || throw(ArgumentError("weighted CUR construction requires Float32 physical inputs"))
+            all(k -> k in _WEIGHTED_CUR_OPTIONS, keys(adaptive_options)) ||
+                throw(ArgumentError("Unsupported weighted CUR adaptive_options. Supported keywords: $_WEIGHTED_CUR_OPTIONS"))
+            _weighted_cur_validate(epsilon_H, rank_cap, get(adaptive_options, :fixed_rank, nothing),
+                get(adaptive_options, :spatial_storage, :dense), get(adaptive_options, :memory_fraction, 0.7),
+                get(adaptive_options, :max_memory_bytes, nothing), get(adaptive_options, :max_seconds, 1800.0),
+                rsvd_chunk)
+        end
     else
         isnothing(epsilon_H) && isempty(adaptive_options) || throw(ArgumentError("epsilon_H and adaptive_options require method=:direct_shared, strategy=:global"))
     end
@@ -750,7 +761,7 @@ function HighOrderLowRankOp(
         use_distributed_rsvd && rsvd_backend === :kernel || throw(ArgumentError(
             "per_readout_storage=:regenerate requires voxel-distributed kernel/Gram rSVD; use rsvd_distribution=:voxel, rsvd_backend=:kernel, rsvd_finalize=:gram"))
     end
-    if is_gpu CUDA.device!(primary_gpu) end
+    if is_gpu && !weighted_cur CUDA.device!(primary_gpu) end
     
     if verbose && use_joint_basis
         @info("Direct Shared execution configuration", primary_gpu=is_gpu ? primary_gpu : nothing,
@@ -783,6 +794,27 @@ function HighOrderLowRankOp(
         voxel_spacing = T[grid.Δx, grid.Δy, grid.Δz]
     end
 
+
+    if weighted_cur
+        memory = _weighted_cur_memory(is_gpu ? gpus : Int[];
+            memory_fraction=get(adaptive_options, :memory_fraction, 0.7),
+            max_memory_bytes=get(adaptive_options, :max_memory_bytes, nothing))
+        # Account for the masked host copies and the temporary array produced
+        # by indexing the coil maps before the phase-builder budget is applied.
+        nPoint = BigInt(nSam)*nDyn
+        residual_count = length(residual_term_range) + (isnothing(concomitant) ? 0 : 4)
+        preparation_bytes = BigInt(nVox)*(2sizeof(Complex{T})*nCha +
+            sizeof(T)*(nTerm+3residual_count+5) + 4sizeof(Int)) +
+            nPoint*sizeof(T)*(2nTerm+3residual_count+2) + BigInt(nCol)
+        if preparation_bytes > memory.host_budget
+            if !isnothing(joint_basis_report)
+                joint_basis_report[] = merge(joint_basis_report[], (; policy=:weighted_cur,
+                    construction_status=:budget_exhausted, failure_reason=:memory_budget,
+                    memory=merge(memory, (; preparation_bytes))))
+            end
+            error("Weighted CUR basis construction failed: memory_budget")
+        end
+    end
 
     mask_host = vec(mask)   # [prod(MatrixSize)]
     kspha = prep_kspha(kspha, k_nominal, nTerm; recon_terms=recon_terms)
@@ -841,7 +873,14 @@ function HighOrderLowRankOp(
         shared_rank = L_rank
         shared_errors = T[]
     elseif use_joint_adaptive_basis
-        if dual_region
+        if weighted_cur
+            resident_host_bytes = sizeof(csm_host) + sizeof(mask_idx_host) + sizeof(bf_host) +
+                sizeof(times_host) + sizeof(fieldmap_host) + sizeof(bf_err_host) + sizeof(kspha_err_host)
+            result = joint_weighted_cur_spatial_basis(times_host, fieldmap_host, bf_err_host, kspha_err_host;
+                epsilon_H, arrayType, gpus, host_master=normal_distribution === :rank,
+                rank_max=rank_cap, seed=rsvd_seed, chunk_size=rsvd_chunk, resident_host_bytes,
+                adaptive_options...)
+        elseif dual_region
             allowed = (:max_extra_tiers, :max_seconds, :memory_fraction, :max_memory_bytes, :spatial_storage)
             all(k -> k in allowed, keys(adaptive_options)) ||
                 throw(ArgumentError("Unsupported dual-region adaptive_options. Supported keywords: $allowed"))
@@ -856,24 +895,31 @@ function HighOrderLowRankOp(
         joint_report = (; (k => v for (k, v) in pairs(result) if k ∉ (:q, :S))...)
         isnothing(joint_basis_report) || (joint_basis_report[] = joint_report)
         if result.construction_status !== :computed
+            weighted_cur && error("Weighted CUR basis construction failed: $(result.failure_reason)")
             if dual_region
                 isnothing(result.S) || _dual_region_projection_free_storage!(result.S)
                 error("Dual-region basis construction failed: $(result.failure_reason)")
             end
             error("Adaptive basis budget exhausted: $(result.failure_reason)")
         end
-        q_host = eltype(result.q) === Complex{T} ? result.q : Complex{T}.(result.q)
-        q = normal_distribution === :rank ? q_host : arrayType(q_host)
-        target = normal_distribution === :rank ? Array : arrayType
-        if result.S isa PackedSpatialBasis
-            stored = _packed_spatial_as_type(T, result.S)
-            basis = stored.payload isa target ? stored : _packed_spatial_to_backend(stored, target)
+        if weighted_cur
+            # The audit checks these same spatial bytes. The rank backend
+            # keeps the host masters; only single/channel need a copy of Q.
+            q, basis = result.q, result.S
         else
-            stored = eltype(result.S) === Complex{T} ? result.S : Complex{T}.(result.S)
-            basis = stored isa target ? stored : target(stored)
+            q_host = eltype(result.q) === Complex{T} ? result.q : Complex{T}.(result.q)
+            q = normal_distribution === :rank ? q_host : arrayType(q_host)
+            target = normal_distribution === :rank ? Array : arrayType
+            if result.S isa PackedSpatialBasis
+                stored = _packed_spatial_as_type(T, result.S)
+                basis = stored.payload isa target ? stored : _packed_spatial_to_backend(stored, target)
+            else
+                stored = eltype(result.S) === Complex{T} ? result.S : Complex{T}.(result.S)
+                basis = stored isa target ? stored : target(stored)
+            end
         end
         shared_rank = result.rank
-        shared_errors = dual_region ? [result.mask_error, result.roi_error] : [sqrt(result.checks.a2[shared_rank])]
+        shared_errors = region_weighted ? [result.mask_error, result.roi_error] : [sqrt(result.checks.a2[shared_rank])]
     elseif use_joint_basis
         q, basis, joint_report = joint_spatial_basis(
             times_host, fieldmap_host, bf_err_host, kspha_err_host;
@@ -1084,91 +1130,118 @@ function HighOrderLowRankOp(
         end
     end
 
-    if is_gpu CUDA.device!(primary_gpu) end
-    csm = normal_distribution === :rank ? csm_host : arrayType(csm_host)
-    mask_idx = normal_distribution === :rank ? mask_idx_host : arrayType(mask_idx_host)
+    caller_device = weighted_cur && is_gpu ? CUDA.device() : nothing
+    csm = mask_idx = zeroth_correction = center_correction = nothing
+    owned_workspace = weighted_cur && is_gpu ? CuVector{Complex{T}}[] : nothing
+    try
+        if is_gpu CUDA.device!(primary_gpu) end
+        if weighted_cur && is_gpu && normal_distribution !== :rank
+            q = CuArray(q)
+        end
+        csm = normal_distribution === :rank ? csm_host : arrayType(csm_host)
+        mask_idx = normal_distribution === :rank ? mask_idx_host : arrayType(mask_idx_host)
     
-    if verbose && basis_layout === :shared
-        @info("Shared spatial basis complete", rank=shared_rank, max_error=maximum(shared_errors), mean_error=sum(shared_errors) / length(shared_errors))
-        @info("Global temporal basis ready", shared_rank=shared_rank, nPoint=nSam * nDyn, size=size(q))
-    elseif verbose
-        @info("Per-readout factors ready", rank_per_readout=L_rank, readouts=nDyn, temporal_size=size(q), spatial_size=size(basis), per_readout_storage, per_readout_cache_size, spatial_bytes=sizeof(basis))
-        basis isa RegeneratedSpatialBasis && @info("Regenerated factor storage", stats=regenerated_basis_stats(basis))
+        if verbose && basis_layout === :shared
+            @info("Shared spatial basis complete", rank=shared_rank, max_error=maximum(shared_errors), mean_error=sum(shared_errors) / length(shared_errors))
+            @info("Global temporal basis ready", shared_rank=shared_rank, nPoint=nSam * nDyn, size=size(q))
+        elseif verbose
+            @info("Per-readout factors ready", rank_per_readout=L_rank, readouts=nDyn, temporal_size=size(q), spatial_size=size(basis), per_readout_storage, per_readout_cache_size, spatial_bytes=sizeof(basis))
+            basis isa RegeneratedSpatialBasis && @info("Regenerated factor storage", stats=regenerated_basis_stats(basis))
+        end
+
+
+        # AbstractNFFTs evaluates the forward transform with a negative Fourier
+        # exponent on integer grid indices.  The explicit high-order operator uses
+        # exp(+i2π k⋅r), so the physical first-order coefficients must be negated
+        # and normalized independently by each voxel spacing.
+        nfft_traj = -Array{T,3}(kspha[nfft_term_range, :, :]) .* reshape(voxel_spacing, :, 1, 1)
+        if normal_distribution === :rank
+            fold_rank_shared_phases!(q, kspha, nfft_traj, MatrixSize, nVox, nfft_center_correction)
+            return rank_shared_operator(q, basis, csm, mask_idx, nfft_traj, Tuple(MatrixSize), L_rank;
+                gpus, sample_batch_size=normal_sample_batch_size, verbose)
+        end
+        nfft_nodes = reshape(nfft_traj, length(nfft_term_range), nSam * nDyn) # dyn1 [all samples]、dyn2 [all samples] ……
+        readout_cache = nothing
+        if basis_layout === :per_readout && per_readout_storage in (:cpu, :regenerate)
+            nfftplan = plan_nfft(arrayType, nfft_traj[:, :, 1], MatrixSize; m=3, σ=1.25)
+            readout_plans = typeof(nfftplan)[]
+            readout_cache = PerReadoutCache(basis, nfft_traj, MatrixSize;
+                capacity=per_readout_cache_size, first_plan=nfftplan)
+        elseif basis_layout === :per_readout
+            readout_plans = [plan_nfft(arrayType, nfft_traj[:, :, dyn], MatrixSize; m=3, σ=1.25) for dyn in 1:nDyn]
+            nfftplan = first(readout_plans)
+        else
+            nfftplan = plan_nfft(arrayType, nfft_nodes, MatrixSize; m=3, σ=1.25)
+            readout_plans = typeof(nfftplan)[]
+        end
+        @assert eltype(nfftplan) == Complex{T} "NFFT plan precision must match the operator precision"
+        if verbose @info("NFFT plans ready", basis_layout, trajectory_eltype=eltype(nfft_nodes), plan_eltype=eltype(nfftplan), nPoint=nSam * nDyn, nfft_per_forward=(basis_layout === :shared ? shared_rank : nDyn * L_rank) * nCha) end
+
+        q_scale = inv(sqrt(T(nVox)))
+        # `kspha` has already been processed by `prep_kspha`. Therefore a leading
+        # zero in `recon_terms` makes this phase identically zero and disables the
+        # zeroth-order correction without requiring a separate branch here.
+        zeroth_phase = vec(Array{T,3}(kspha[1:1, :, :]))
+        zeroth_correction = arrayType(exp.(Complex{T}(0, T(2π)) .* zeroth_phase))
+        if nfft_center_correction
+            # For an even dimension, AbstractNFFTs' integer-centred indices and
+            # Grid's physical voxel centres differ by +1/2 voxel.  Odd dimensions
+            # already share the same centre and must not receive this correction.
+            # Fold the zeroth-order temporal phase, parity-aware centre phase, and
+            # 1/sqrt(nVox) normalization into q once; ctprod! then uses their conjugates.
+            center_offsets = T[iseven(n) ? -0.5 : 0.0 for n in MatrixSize]
+            center_phase = vec(sum(nfft_traj .* reshape(center_offsets, :, 1, 1); dims=1))
+            center_correction = arrayType(exp.(Complex{T}(0, T(2π)) .* center_phase))
+            q .*= q_scale .* reshape(zeroth_correction .* center_correction, :, 1)
+        else
+            q .*= q_scale .* reshape(zeroth_correction, :, 1)
+        end
+
+        nGrid = prod(grid.matrixSize)
+        workspace_samples = basis_layout === :per_readout ? nSam : nSam * nDyn
+        function workspace_vector(n)
+            vector = similar(q, Complex{T}, n)
+            isnothing(owned_workspace) || push!(owned_workspace, vector)
+            return vector
+        end
+        workspace = HighOrderLowRankWorkspace(
+            fill!(workspace_vector(nGrid), 0),
+            workspace_vector(nGrid),
+            workspace_vector(workspace_samples),
+            workspace_vector(workspace_samples),
+            workspace_vector(nVox),
+            workspace_vector(nVox),
+            workspace_vector(nVox),
+        )
+        normal_backend = HighOrderNormalBackend(normal_distribution, copy(gpus), verbose, nothing, nothing)
+        normal_backend.method = normal_method
+        normal_backend.coil_batch_size = normal_coil_batch_size
+        normal_backend.options = normal_options
+
+        Mv = Mtu = arrayType(Vector{Complex{T}}(undef, 0))
+        return HighOrderLowRankOp{T, Nothing, typeof(ctprod!), typeof(nfftplan), typeof(q), typeof(basis), typeof(csm), typeof(workspace), typeof(Mv)}(
+            nSam, nVox, nCha, nDyn, L_rank,
+            basis_layout, per_readout_storage, per_readout_cache_size, readout_cache, q, basis, csm,
+            nfftplan, readout_plans, nfft_traj, mask_idx, grid.matrixSize, workspace, normal_backend,
+            nRow, nCol, false, false, prod!, nothing, ctprod!,
+            0, 0, 0,
+            Mv, Mtu,
+        )
+    catch
+        if weighted_cur
+            for owned in (q, basis, csm, mask_idx, zeroth_correction, center_correction)
+                _dual_region_projection_free_storage!(owned)
+            end
+            isnothing(owned_workspace) || foreach(CUDA.unsafe_free!, owned_workspace)
+            if !isnothing(joint_basis_report)
+                joint_basis_report[] = merge(joint_basis_report[], (;
+                    construction_status=:not_computed, failure_reason=:executor_setup))
+            end
+        end
+        rethrow()
+    finally
+        isnothing(caller_device) || CUDA.device!(caller_device)
     end
-
-
-    # AbstractNFFTs evaluates the forward transform with a negative Fourier
-    # exponent on integer grid indices.  The explicit high-order operator uses
-    # exp(+i2π k⋅r), so the physical first-order coefficients must be negated
-    # and normalized independently by each voxel spacing.
-    nfft_traj = -Array{T,3}(kspha[nfft_term_range, :, :]) .* reshape(voxel_spacing, :, 1, 1)
-    if normal_distribution === :rank
-        fold_rank_shared_phases!(q, kspha, nfft_traj, MatrixSize, nVox, nfft_center_correction)
-        return rank_shared_operator(q, basis, csm, mask_idx, nfft_traj, Tuple(MatrixSize), L_rank;
-            gpus, sample_batch_size=normal_sample_batch_size, verbose)
-    end
-    nfft_nodes = reshape(nfft_traj, length(nfft_term_range), nSam * nDyn) # dyn1 [all samples]、dyn2 [all samples] ……
-    readout_cache = nothing
-    if basis_layout === :per_readout && per_readout_storage in (:cpu, :regenerate)
-        nfftplan = plan_nfft(arrayType, nfft_traj[:, :, 1], MatrixSize; m=3, σ=1.25)
-        readout_plans = typeof(nfftplan)[]
-        readout_cache = PerReadoutCache(basis, nfft_traj, MatrixSize;
-            capacity=per_readout_cache_size, first_plan=nfftplan)
-    elseif basis_layout === :per_readout
-        readout_plans = [plan_nfft(arrayType, nfft_traj[:, :, dyn], MatrixSize; m=3, σ=1.25) for dyn in 1:nDyn]
-        nfftplan = first(readout_plans)
-    else
-        nfftplan = plan_nfft(arrayType, nfft_nodes, MatrixSize; m=3, σ=1.25)
-        readout_plans = typeof(nfftplan)[]
-    end
-    @assert eltype(nfftplan) == Complex{T} "NFFT plan precision must match the operator precision"
-    if verbose @info("NFFT plans ready", basis_layout, trajectory_eltype=eltype(nfft_nodes), plan_eltype=eltype(nfftplan), nPoint=nSam * nDyn, nfft_per_forward=(basis_layout === :shared ? shared_rank : nDyn * L_rank) * nCha) end
-
-    q_scale = inv(sqrt(T(nVox)))
-    # `kspha` has already been processed by `prep_kspha`. Therefore a leading
-    # zero in `recon_terms` makes this phase identically zero and disables the
-    # zeroth-order correction without requiring a separate branch here.
-    zeroth_phase = vec(Array{T,3}(kspha[1:1, :, :]))
-    zeroth_correction = arrayType(exp.(Complex{T}(0, T(2π)) .* zeroth_phase))
-    if nfft_center_correction
-        # For an even dimension, AbstractNFFTs' integer-centred indices and
-        # Grid's physical voxel centres differ by +1/2 voxel.  Odd dimensions
-        # already share the same centre and must not receive this correction.
-        # Fold the zeroth-order temporal phase, parity-aware centre phase, and
-        # 1/sqrt(nVox) normalization into q once; ctprod! then uses their conjugates.
-        center_offsets = T[iseven(n) ? -0.5 : 0.0 for n in MatrixSize]
-        center_phase = vec(sum(nfft_traj .* reshape(center_offsets, :, 1, 1); dims=1))
-        center_correction = arrayType(exp.(Complex{T}(0, T(2π)) .* center_phase))
-        q .*= q_scale .* reshape(zeroth_correction .* center_correction, :, 1)
-    else
-        q .*= q_scale .* reshape(zeroth_correction, :, 1)
-    end
-
-    nGrid = prod(grid.matrixSize)
-    workspace_samples = basis_layout === :per_readout ? nSam : nSam * nDyn
-    workspace = HighOrderLowRankWorkspace(
-        fill!(similar(q, Complex{T}, nGrid), 0),
-        similar(q, Complex{T}, nGrid),
-        similar(q, Complex{T}, workspace_samples),
-        similar(q, Complex{T}, workspace_samples),
-        similar(q, Complex{T}, nVox),
-        similar(q, Complex{T}, nVox),
-        similar(q, Complex{T}, nVox),
-    )
-    normal_backend = HighOrderNormalBackend(normal_distribution, copy(gpus), verbose, nothing, nothing)
-    normal_backend.method = normal_method
-    normal_backend.coil_batch_size = normal_coil_batch_size
-    normal_backend.options = normal_options
-
-    Mv = Mtu = arrayType(Vector{Complex{T}}(undef, 0))  
-    return HighOrderLowRankOp{T, Nothing, typeof(ctprod!), typeof(nfftplan), typeof(q), typeof(basis), typeof(csm), typeof(workspace), typeof(Mv)}(
-        nSam, nVox, nCha, nDyn, L_rank,
-        basis_layout, per_readout_storage, per_readout_cache_size, readout_cache, q, basis, csm,
-        nfftplan, readout_plans, nfft_traj, mask_idx, grid.matrixSize, workspace, normal_backend,
-        nRow, nCol, false, false, prod!, nothing, ctprod!,
-        0, 0, 0, 
-        Mv, Mtu,
-    )
 end
 
 # -------------------------------------------------------------------------
