@@ -134,6 +134,20 @@ using CUDA
                 @test ample.primary_peak_estimate < remote_limit
                 @test wide_plan(remote_limit).full_shards
                 @test !wide_plan(remote_limit-1).full_shards
+
+                started = Threads.Atomic{Bool}(false)
+                worker_started = (_, _) -> (started[] = true)
+                deadline = () -> started[] && throw(H.WeightedCURTimeLimit())
+                failure = try
+                    H._dual_region_parallel_spatial(Pgpu, Acal, co; gpus=selected, storage=:packed24,
+                        assembly=:primary, worker_hook=worker_started, check_budget=deadline,
+                        chunk_size=64, memory_budget_bytes=10_000_000)
+                    nothing
+                catch err
+                    err
+                end
+                @test started[] && H._weighted_cur_time_failure(failure)
+                @test CUDA.device() == caller_device
             end
             @test_throws H.DualRegionProjectionBudgetError H._dual_region_parallel_spatial(Pgpu, Acal, co;
                 gpus=selected, device_memory_bytes=1,

@@ -35,6 +35,17 @@ using Test, Random, LinearAlgebra
     @test size(packed.S.scales, 1) == cld(size(P, 1), 32)
     @test norm(Matrix(packed.S)-dense.S) / norm(dense.S) < 4e-7
 
+    equal = HighOrderMRI._weighted_cur_build(A, P, roi, [1, 122]; options...,
+        fixed_rank=dense.rank, spatial_storage=:packed24, roi_weight=0.0)
+    weighted_indices, equal_indices = packed.selected_indices, equal.selected_indices
+    @test equal.rank == packed.rank
+    @test equal.independent_audit_pass
+    @test all(key -> getproperty(equal_indices, key) == getproperty(weighted_indices, key),
+        (:t, :j, :wt, :development, :audit))
+    @test sum(weighted_indices.wv) ≈ 1.25
+    @test sum(equal_indices.wv) ≈ 1.0
+    @test sum(equal_indices.wv[in.(equal_indices.j, Ref(Set(roi)))]) ≈ length(roi)/size(P, 1)
+
     budget = HighOrderMRI._weighted_cur_build(A, P, roi, [1, 122]; options...,
         max_memory_bytes=8)
     @test budget.failure_reason === :memory_budget
@@ -58,14 +69,16 @@ end
         development=(; rows=[2,3], voxels=[2,18], nb=1, weights=[0.5,0.5]),
         audit=(; rows=[6,7], voxels=[3,19], nb=1, weights=[0.5,0.5]),
     )
-    result = HighOrderMRI._weighted_cur_build(A, P, 17:20, [1, 9, 17];
-        epsilon_H=1e-3, rank_max=3, samples, panels, spatial_storage=:packed24,
-        retain_indices=true)
-    @test result.development_pass
-    @test !result.independent_audit_pass
-    @test result.empirical_status === :failed
-    @test result.failure_reason === :independent_tolerance
-    @test result.rank == only(result.attempts).rank == 1
-    @test result.q === nothing && result.S === nothing
-    @test result.local_errors == (; endpoints=nothing, tail=nothing)
+    for wv in (samples.wv, [0.8, 0.2])
+        result = HighOrderMRI._weighted_cur_build(A, P, 17:20, [1, 9, 17];
+            epsilon_H=1e-3, rank_max=3, samples=(; samples..., wv), panels,
+            spatial_storage=:packed24, retain_indices=true)
+        @test result.development_pass
+        @test !result.independent_audit_pass
+        @test result.empirical_status === :failed
+        @test result.failure_reason === :independent_tolerance
+        @test result.rank == only(result.attempts).rank == 1
+        @test result.q === nothing && result.S === nothing
+        @test result.local_errors == (; endpoints=nothing, tail=nothing)
+    end
 end
