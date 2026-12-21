@@ -52,5 +52,8 @@ and [multi-GPU guide](/guide/multi-gpu).
 
 Use `method` and `strategy` to select the algorithm. `joint_*` options tune
 Direct Shared's Per-readout strategy; `adaptive_options` configures Global.
+Direct Shared Global includes [Weighted CUR](/guide/weighted-cur) and
+[Dual Region](/guide/direct-shared-global#dual-region-policy) as optional
+construction policies.
 These controls retain their numerical meanings. See the
 [complete API](/reference/highorderlowrankop) and [validation guide](/guide/validation).

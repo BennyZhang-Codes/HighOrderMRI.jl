@@ -9,14 +9,27 @@ function highorder_batched_adjoint! end
 function highorder_batched_forward! end
 
 
+function release_highorder_spatial_basis!(basis)
+    CUDA.unsafe_free!(basis)
+    return nothing
+end
+
+function release_highorder_spatial_basis!(basis::PackedSpatialBasis)
+    _packed_spatial_release!(basis)
+    return nothing
+end
+
+
 release_highorder_batched_workspace!(workspace) = nothing
 
-function validate_highorder_normal_options(method, options)
+function validate_highorder_normal_options(method, options, distribution=:single)
     isempty(options) && return nothing
-    method === :batched || throw(ArgumentError("normal_options requires normal_method=:batched"))
-    allowed = (:fft, :native_ptx, :vkfft_library, :coefficient_cache_bytes)
+    rank = distribution === :rank && method === :standard
+    rank || method === :batched || throw(ArgumentError("normal_options requires batched or rank-sharded execution"))
+    allowed = rank ? (:fft, :native_ptx, :vkfft_library) : (:fft, :native_ptx, :vkfft_library, :coefficient_cache_bytes)
     all(key -> key in allowed, keys(options)) || throw(ArgumentError("unsupported normal_options key"))
     fft = get(options, :fft, :cufft)
+    rank && fft !== :vkfft_pruned && throw(ArgumentError("rank normal_options requires fft=:vkfft_pruned"))
     fft in (:cufft, :vkfft_pruned) || throw(ArgumentError("normal_options.fft must be :cufft or :vkfft_pruned"))
     if fft === :cufft
         keys(options) == (:fft,) || throw(ArgumentError("native resources require fft=:vkfft_pruned"))

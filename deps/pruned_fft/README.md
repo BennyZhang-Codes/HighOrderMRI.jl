@@ -1,10 +1,10 @@
 # Experimental pruned FFT execution
 
-This is a default-off experiment for the existing NonuniformFFTs 0.9.6,
-3D Float32 shared-factor batched path. It combines native scatter and gather
+This opt-in backend supports 3D Float32 shared factors and NonuniformFFTs 0.9.6
+on CUDA. The coil-batched path combines native scatter and gather
 with a loop-unroll factor of 9, VkFFT pruning of known FFT padding, compact image
-padding, and an optional budgeted Float32 coefficient cache. Shared LR and Joint factor
-construction, the logical FFT grid, weights and normalization remain unchanged.
+padding, and an optional budgeted Float32 coefficient cache. Both execution
+paths preserve factor construction, the FFT grid, weights and normalization.
 
 Build resources explicitly from the package root; package loading never invokes
 the compiler:
@@ -20,6 +20,8 @@ The tested VkFFT revision is `066a17c17068c0f11c9298d848c2976c71fad1c1`.
 The bridge retains its internal experimental C ABI names. Build metadata records
 source/header/binary hashes and compiler flags. Resources are local experiment
 outputs, not portable release artifacts. No prebuilt binary is stored here.
+
+## Coil batches
 
 Pass these options to `HighOrderLowRankOp`, together with existing physical and
 factor-construction parameters:
@@ -40,6 +42,34 @@ cache bytes. No interpolation coefficients are quantized. The noncached native
 scatter remains available. Parent `close(op)` synchronizes each worker and
 closes the foreign FFT plan and native module before stopping its workers.
 
+## Rank sharding
+
+Rebuild the PTX with the same command above. Select the NonuniformFFTs backend
+before constructing the operator. Use these keywords for one coil at a time
+with a single batch of all ADCs on each rank worker.
+
+```julia
+normal_distribution=:rank,
+normal_method=:standard,
+normal_sample_batch_size=nSam*nDyn,
+normal_options=(
+    fft=:vkfft_pruned,
+    native_ptx="/path/to/resources/highorder_native.ptx",
+    vkfft_library="/path/to/resources/libhighorder_vkfft.so",
+),
+```
+
+The two native kernels `rank_gather4` and `rank_output216` reuse the same
+point table. It stores two indices and 18 window values per ADC. Each worker
+also stores three words per masked voxel for fused pad/crop. The coefficient
+cache option applies only to coil batching. The rank kernels require half-support
+3, FFT axes from 13 to 32766, and signed 32-bit grid and point-table offsets.
+The original rank reduction combines the signal before weighting and applying
+the adjoint. Omit `normal_options` to retain standard rank execution with
+arbitrary supported sample batches.
+
+## Validation
+
 Missing files, unsupported configurations and plan failures throw errors. The
 options do not silently change the NUFFT library or select a coarser model.
 `normal_options=(;)` retains Julia kernels and cuFFT, and `normal_method` still
@@ -49,7 +79,10 @@ Native window and coefficient offsets must fit Int32; unsupported ranges are
 rejected before allocating the native metadata. The opt-in GPU tests in
 `test/HighOrderLowRank/test_pruned_normal.jl` cover independent FP64 FFT sums,
 weighted normals and adjoints, coil tails, multiple GPUs, cross-context close,
-and recovery from failed native setup. Run the test suite in an environment
+and recovery from failed native setup. `test/HighOrderLowRank/test_rank_pruned.jl`
+compares dense and Packed24 factors against the standard rank path, including
+repeated points, partial tiles, weighted RHS and cross-rank terms.
+Run the test suite in an environment
 with NonuniformFFTs 0.9.6 installed, setting `HIGHORDERMRI_TEST_PRUNED_NORMAL=true`,
 `HIGHORDERMRI_NATIVE_PTX` and `HIGHORDERMRI_VKFFT_LIBRARY` to the built resources,
-and `HIGHORDERMRI_TEST_GPUS` to the visible CUDA device ids to test.
+and `HIGHORDERMRI_TEST_GPUS` to at least two visible CUDA device IDs.

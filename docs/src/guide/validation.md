@@ -76,6 +76,12 @@ $$
 
 These primary operator checks are performed on the unaligned complex data. Global phase or intensity alignment should not be applied before computing the reported operator error.
 
+The [Weighted CUR](/guide/weighted-cur) report gives sampled residual phase
+errors on a reserved time and spatial support. Endpoint and tail diagnostics
+use independent spatial sites, with any reused ADC states counted in the
+report. Use separate operator and image tests to establish reconstruction
+accuracy.
+
 ## Low-rank comparison baselines
 
 Low-rank separation of higher-order encoding has been established previously, and the local randomized factorization used here builds on standard rSVD methodology. [[2]](/references#ref-2 "Wilm BJ, Barmet C, Pruessmann KP. Fast higher-order MR image reconstruction using singular-vector separation. IEEE Trans Med Imaging. 2012;31:1396-1403.") [[4]](/references#ref-4 "Halko N, Martinsson PG, Tropp JA. Finding structure with randomness: Probabilistic algorithms for constructing approximate matrix decompositions. SIAM Rev. 2011;53:217-288.")

@@ -16,6 +16,7 @@ iterative reconstruction. The default reconstruction strategy is `:single`.
 | Explicit legacy encoding | `HighOrderExplicitOp(...; implementation=:kernel, backend=:legacy)` | Masked voxels; each worker retains its spatial rows. |
 | Explicit resident encoding | `backend=:direct`, `:blocked`, `:cached`, or `:cached_full` | Samples; each worker retains all masked voxels and coils for its sample range. |
 | Low-rank rSVD setup | `rsvd_distribution=:voxel` | Masked voxels during factor construction and shared-basis updates. |
+| Weighted CUR setup | `policy=:weighted_cur` with `arrayType=CuArray` and `gpus` | Temporal and spatial projection tiles across the listed devices. |
 | Low-rank reconstruction | `normal_distribution=:single` | CPU execution with `arrayType=Array`, or primary-GPU execution with `CuArray`. |
 | Low-rank reconstruction | `normal_distribution=:channel` | Receive coils; shared temporal and spatial factors are retained in full on each worker. |
 | Low-rank reconstruction | `normal_distribution=:rank` | Shared temporal and spatial factor columns; coil-map columns are also distributed, and samples are processed in batches. |
@@ -220,9 +221,13 @@ requires:
 Direct Shared (Global strategy) instead uses
 `method=:direct_shared, strategy=:global` with
 `epsilon_H`, `global_basis_tol=nothing` and `rsvd_distribution=:auto` or
-`:single`. Its factor construction uses the primary GPU; rank-distributed
-execution starts afterward from the returned host factors. See its
-[construction and acceptance scope](/theory/joint-adaptive-low-rank).
+`:single`. The default Global policy builds on the primary device. Dual
+Region and Weighted CUR can use the listed devices for factor projection.
+In rank-distributed execution, both assemble the spatial master on the host.
+Weighted CUR also assembles the rounded temporal master on the host before
+fitting the spatial coefficients. See the
+[Global policy guide](/guide/direct-shared-global) and the
+[Weighted CUR example](/guide/weighted-cur#use-the-policy).
 
 The parent operator retains complete `q`, `basis`, and CSM arrays in host RAM.
 Persistent workers and NFFT plans are created on the first forward, adjoint, or
@@ -241,6 +246,8 @@ For a coil whose map is owned by another worker, the map is uploaded from the
 host master into a reusable single-coil buffer. Each worker still needs full
 image-grid/NFFT workspaces and its factor columns, so rank distribution does not
 guarantee equal memory use or that a particular reconstruction fits.
+Plan capacity separately for construction and for the reconstructed image,
+NFFT workspaces, solver arrays, and full-size residual or objective checks.
 
 ### Cross-rank terms and communication
 
@@ -292,12 +299,52 @@ NonuniformFFTs backend supports variable-length sample batches. If that optional
 environment, select it before creating the operator:
 
 ```julia
-using AbstractNFFTs, NonuniformFFTs
+using HighOrderMRI, AbstractNFFTs, NonuniformFFTs
 AbstractNFFTs.set_active_backend!(NonuniformFFTs.backend())
 ```
 
 This selection applies to subsequently created plans. It does not update an
 existing operator's plans.
+
+### Pruned FFT on rank workers
+
+With enough memory, set `normal_sample_batch_size=nSam*nDyn` to process every
+ADC of a coil in one batch. Each mode then needs one forward and one adjoint
+FFT per coil in a normal product. This setting also works with the standard
+rank path.
+
+For 3D Float32 shared factors, the optional NonuniformFFTs 0.9.6 CUDA path can
+reuse the worker's FFT grid, fuse the masked image operations with padding and
+cropping, and share one interpolation table between both directions. Build the
+[native resources](/reference/highorderlowrankop#experimental-pruned-fft-combination)
+and select the backend after loading HighOrderMRI. For an existing W-CUR
+problem with at least two visible GPUs and an image `x` on GPU 0, use
+
+```julia
+using HighOrderMRI, CUDA, AbstractNFFTs, NonuniformFFTs
+AbstractNFFTs.set_active_backend!(NonuniformFFTs.backend())
+
+resources = "/path/to/resources"
+op = HighOrderLowRankOp(grid, kspha, times; fieldmap, csm, mask,
+    arrayType=CuArray, gpus=[0, 1], method=:direct_shared, strategy=:global,
+    policy=:weighted_cur, epsilon_H=0.01, adaptive_options=(; spatial_storage=:packed24),
+    normal_distribution=:rank, normal_method=:standard,
+    normal_sample_batch_size=length(times),
+    normal_options=(fft=:vkfft_pruned,
+        native_ptx=joinpath(resources, "highorder_native.ptx"),
+        vkfft_library=joinpath(resources, "libhighorder_vkfft.so")))
+signal = try
+    op * vec(x)
+finally
+    close(op)
+end
+```
+
+The point table covers the original ADC order and a fixed grid. Changing
+the nodes between batches would invalidate it. For smaller batches, omit
+`normal_options`. Each worker needs about 80 bytes per ADC and 12 bytes per
+masked voxel for the tables, plus tile indices, temporary storage, the
+NUFFT plan and the usual rank buffers. Check each device separately.
 
 ### Minimal rank example
 

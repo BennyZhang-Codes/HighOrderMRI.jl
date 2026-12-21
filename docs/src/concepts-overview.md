@@ -54,6 +54,7 @@ supported multi-GPU execution. Agreement between these implementations assesses 
 factors, [Incremental Shared](/guide/incremental-shared) (the existing default),
 or [Direct Shared](/guide/direct-shared). Direct Shared has Per-readout and
 Global strategies, with different coefficient orderings and rank checks.
+Global can use its default policy, Dual Region or [Weighted CUR](/guide/weighted-cur).
 All approximate residual spatial phase. The NFFT evaluates active x/y Fourier
 terms in 2D and x/y/z terms in 3D; `kz*z` remains in the 2D residual. NFFT
 approximation error is separate from factor-construction error. The theory

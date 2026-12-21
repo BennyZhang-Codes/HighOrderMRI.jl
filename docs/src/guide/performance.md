@@ -35,6 +35,12 @@ Independent per-readout factors instead use $N_{\mathrm{ro}} L N_c$ applications
 
 The [LowRank reference](/reference/highorderlowrankop) distinguishes setup workspace, retained factors, NFFT plans, sample batches and solver storage. Its documented backend restrictions apply when choosing a batch size.
 
+[Weighted CUR](/guide/weighted-cur) can distribute temporal and spatial
+projection during construction. Rank sharding assembles host master factors.
+Its construction time includes development checks, rounded coefficient
+recovery and the independent check of the final factors. Report these costs
+separately when comparing fixed-rank and adaptive construction.
+
 ## Backend and precision tradeoffs
 
 Record element types, NFFT backend, rSVD finalization and effective CUDA math mode. Gram finalization squares the condition number of the projected matrix; an FP64 eigendecomposition cannot recover directions already lost in lower-precision Gram accumulation. A different finalization method may change workspace and communication as well as numerical error. See [low-rank principles](/theory/low-rank).

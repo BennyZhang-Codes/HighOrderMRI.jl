@@ -22,10 +22,10 @@ function NonuniformFFTs._type2_fft!(data::BatchedFFTData)
     return data.us
 end
 
-struct BatchedHighOrderNormalWorkspace{B,M,P,E}
+struct BatchedHighOrderNormalWorkspace{B,M,P,E,S}
     plan::P
     q::CuMatrix{ComplexF32}
-    basis::CuMatrix{ComplexF32}
+    basis::S
     csm::CuMatrix{ComplexF32}
     weights2::CuVector{Float32}
     samples::CuMatrix{ComplexF32}
@@ -71,7 +71,8 @@ function kernel_cache_windows!(starts, windows, permutation, points, kernels, mo
     return nothing
 end
 
-function kernel_spatial_maps!(mask_to_fft, fft_to_mask, deconvolution, indices, index_map, phi, dims, fft_dims, nv)
+function kernel_spatial_maps!(mask_to_fft, fft_to_mask, deconvolution, indices, index_map, phi, dims, fft_dims, nv,
+    adjoint_scale=nothing, scale=1f0)
     v = (blockIdx().x-1)*blockDim().x + threadIdx().x
     if v <= nv
         @inbounds i = indices[v]
@@ -82,7 +83,9 @@ function kernel_spatial_maps!(mask_to_fft, fft_to_mask, deconvolution, indices, 
             j = index_map[1][a]+fft_dims[1]*((index_map[2][b]-1)+fft_dims[2]*(index_map[3][c]-1))
             mask_to_fft[v] = j
             isempty(fft_to_mask) || (fft_to_mask[j] = v)
-            deconvolution[v] = 1f0/(phi[1][a]*phi[2][b]*phi[3][c])
+            den = phi[1][a]*phi[2][b]*phi[3][c]
+            deconvolution[v] = 1f0/den
+            isnothing(adjoint_scale) || (adjoint_scale[v] = scale/den)
         end
     end
     return nothing
@@ -179,7 +182,7 @@ function H.highorder_batched_workspace(plan::NonuniformFFTs.NFFTPlan{Float32,3},
             M == 3 || throw(ArgumentError("experimental pruned execution requires NUFFT half-support 3"))
             batched, execution = pruned_batched_plan(batched, starts, windows, ids, chunks, mask_idx, grid_size, options, Val(batch))
         end
-        return BatchedHighOrderNormalWorkspace{batch,M,typeof(batched),typeof(execution)}(batched,q,basis,csm,weights2,
+        return BatchedHighOrderNormalWorkspace{batch,M,typeof(batched),typeof(execution),typeof(basis)}(batched,q,basis,csm,weights2,
             CUDA.zeros(ComplexF32,nt,batch),CUDA.zeros(ComplexF32,nt,batch),
             mask_to_fft,fft_to_mask,deconvolution,starts,windows,permutation,CuArray(ids),CuArray(chunks),execution)
     catch
@@ -431,5 +434,6 @@ function H.release_highorder_batched_workspace!(workspace::BatchedHighOrderNorma
 end
 
 include("NonuniformFFTs/experimental_pruned.jl")
+include("NonuniformFFTs/rank_pruned.jl")
 
 end

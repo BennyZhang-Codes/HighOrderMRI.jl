@@ -13,6 +13,7 @@ Direct Shared has [Per-readout](/guide/direct-shared-per-readout) and
 [Global](/guide/direct-shared-global) strategies. These describe shared-basis
 construction and rank selection, independently of CUDA scheduling and FFT
 execution. The default LowRank method remains Incremental Shared.
+Global offers its default policy, Dual Region and [Weighted CUR](/guide/weighted-cur).
 
 ```mermaid
 flowchart TD
