@@ -48,7 +48,11 @@ An adjoint backprojection alone does not solve this objective.
 
 For CUDA LowRank and resident explicit execution, place the data matrix and
 raw weight vector on `first(gpus)` using the operator's complex precision.
-The wrapper returns a CPU image. The legacy explicit kernel path instead uses
+With [local coil storage](/guide/multi-gpu#local-coil-storage), CGNR and
+`NoNormalization()`, a CPU `Matrix{ComplexF32}` and raw weight vector are
+also supported. Workers form $A^H W^H W y$ by coil group and pass the sum
+to CGNR with the same weighted normal. Supply raw, unsquared weights and
+unweighted measurements in both cases. The wrapper returns a CPU image. The legacy explicit kernel path instead uses
 host solver vectors. See [resource ownership](/reference/resources).
 
 

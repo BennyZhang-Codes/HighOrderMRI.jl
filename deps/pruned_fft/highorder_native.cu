@@ -218,3 +218,5 @@ SPREAD(8)
 SPREAD_COEFFS(2)
 SPREAD_COEFFS(4)
 SPREAD_COEFFS(8)
+
+#include "highorder_rank.cu"

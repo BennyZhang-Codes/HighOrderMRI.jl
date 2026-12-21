@@ -27,11 +27,13 @@ a CPU `Array` reshaped to `recParams[:reconSize]`.
 
 For CUDA low-rank reconstruction and resident explicit backends, pass data
 and weights as CUDA arrays on the primary GPU to match the solver's CUDA
-storage. This wrapper does not move those inputs to the GPU automatically.
+storage. With the optional `channel_storage=:local` backend, CGNR with
+`NoNormalization()` also accepts a CPU data matrix and raw weights. Each
+worker forms its part of the weighted right-hand side from its own coils.
 
-For `HighOrderLowRankOp`, channel/readout backends initialize on a normal
-request; rank execution can initialize on a forward, adjoint, or normal
-request. By default, the wrapper releases the owned distributed backend in a
+For `HighOrderLowRankOp`, the first normal request initializes the workers.
+Local channel and rank execution can also start on a forward or adjoint
+request. By default, the wrapper releases the owned backend in a
 `finally` block, including when reconstruction throws an exception.
 
 Set `release_backend=false` to retain that backend for another reconstruction
@@ -39,9 +41,8 @@ with the same operator and weights. Call `close(HOOp)` after its final use.
 Backend release retains the parent's factor arrays and per-readout source
 queue; `close(HOOp)` also releases that queue. Later use of the parent can
 recreate these resources lazily. To change normal weights while retaining
-a distributed parent (`:channel`, `:readout`, or `:rank`), release the old
-backend first and obtain a fresh normal view. The `:single` path has no such
-owned distributed backend.
+a distributed parent or batched `:single` operator, release the old backend
+first and obtain a fresh normal view. Standard `:single` has no owned backend.
 
 Resident explicit operators require a separate `close(HOOp)` after their
 final use; this keyword handles only low-rank distributed backends.
@@ -57,7 +58,10 @@ function recon_HOOp(
     release_backend :: Bool = true,
 ) where T<:AbstractFloat
     try
-        if HOOp isa HighOrderLowRankOp && HOOp.q isa CuArray
+        local_channels = HOOp isa HighOrderLowRankOp && local_channel_storage(HOOp.normal_backend.options)
+        if local_channels
+            CUDA.device!(HOOp.normal_backend.primary_gpu)
+        elseif HOOp isa HighOrderLowRankOp && HOOp.q isa CuArray
             primary_gpu = first(HOOp.normal_backend.gpus)
             CUDA.device!(primary_gpu)
             CUDA.device_synchronize(; blocking=true)
@@ -71,6 +75,20 @@ function recon_HOOp(
         end
 
         recoParams = merge(defaultRecoParams(), recParams)
+
+        if local_channels && Data isa Matrix
+            recParams[:solver] === CGNR && recoParams[:normalizeReg] isa NoNormalization ||
+                throw(ArgumentError("host channel data require CGNR with NoNormalization(); use CUDA inputs for other solvers"))
+            size(Data) == (HOOp.nSam * HOOp.nDyn, HOOp.nCha) && length(weight) == size(Data,1) ||
+                throw(DimensionMismatch("inconsistent channel data or weights"))
+            # CGNR's normal-only entry accepts AᴴWᴴWy. Keep the measurements
+            # on the host and transfer each worker's contiguous coil range once.
+            normal = normalOperator(HOOp, abs2.(Array(weight)))
+            rhs = CuVector{Complex{T}}(undef, size(HOOp, 2))
+            multi_gpu_highorder_adjoint!(rhs, HOOp.normal_backend.operator.state, vec(Data); weighted_rhs=true)
+            solver = createLinearSolver(CGNR; AHA=normal, reg=recParams[:reg], recoParams...)
+            return Array(reshape(solve!(solver, rhs), recParams[:reconSize]))
+        end
 
         _, nCha = size(Data)
         Data = vec(Data) .* repeat(weight, nCha)

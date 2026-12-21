@@ -69,11 +69,9 @@ end
 """
 Configuration and owned state for a low-rank reconstruction backend.
 
-Channel- and readout-distributed backends, and the optional batched
-single-device backend, initialize on the first `normalOperator` request.
-A rank-distributed backend also initializes on the
-first forward or adjoint request. Before initialization, this object holds
-configuration rather than worker NFFT plans and workspaces.
+The first `normalOperator` request initializes the workers. Rank distribution
+and `channel_storage=:local` also initialize on a forward or adjoint request.
+Until then, this object holds only the execution configuration.
 
 The parent `HighOrderLowRankOp` owns `operator` and its persistent GPU workers.
 Shared and streamed per-readout adjoints can reuse channel/readout workers
@@ -480,10 +478,11 @@ has no separate `primary_gpu` keyword. Request at least two IDs for
   through host buffers. Channel/readout normal products likewise stage
   image broadcasts and reductions through the host.
 
-Channel/readout workers initialize on the first normal request. Selected
-adjoint paths reuse them afterward; a standalone forward still uses the
-parent's single-device path. Rank workers initialize on the first forward,
-adjoint, or normal request. Allow at least one Julia default thread per active
+By default, channel/readout workers initialize on the first normal request.
+Selected adjoint paths reuse them afterward. A standalone forward uses the
+parent's single-device path. Rank mode and `channel_storage=:local` initialize
+workers on the first forward, adjoint or normal request.
+Allow at least one Julia default thread per active
 GPU worker, and a coordinator thread where possible.
 
 `normal_sample_batch_size=12_000_000` must be positive in every mode, but only
@@ -492,6 +491,13 @@ rank execution uses it. Its effective size is
 It bounds sample workspaces, not full temporal-factor columns, spatial
 factors, coil maps, image/NFFT grids, solver vectors, complete input/output
 data, or setup allocations. Smaller batches repeat transforms and transfers.
+
+For rank sharding, setting `normal_sample_batch_size=nSam*nDyn` uses one batch.
+To use the experimental single-volume pruned FFT on each rank worker, also pass
+`normal_options=(fft=:vkfft_pruned, native_ptx=..., vkfft_library=...)` with
+`normal_method=:standard`. This requires a full batch, the NonuniformFFTs 0.9.6
+CUDA backend and 3D Float32 shared factors. The workers share one interpolation
+table per device between forward and adjoint. See `deps/pruned_fft/README.md`.
 
 With the default NFFT.jl 0.14.3 GPU plans, use a full batch or a divisor of
 `nSam*nDyn`: the current node-update path does not update all output-shape
@@ -513,11 +519,12 @@ shape `(nVox,shared_rank)`. For per-readout layout, `q` has shape
 `(nSam*nDyn,L_rank)` and the logical spatial bank has shape
 `(nVox,L_rank*nDyn)`. Regeneration stores that bank implicitly.
 
-In rank mode, `q`, `basis`, and `csm` are host matrices, while solver storage
-is CUDA storage on the primary GPU. The allocating expression `op*x` follows
+Rank mode and `channel_storage=:local` keep `q`, `basis` and `csm` on the host.
+Solver vectors reside on the primary GPU. The allocating expression `op*x` follows
 `q` and therefore returns a host vector. `mul!` accepts a preallocated GPU
 output. For CUDA `recon_HOOp`, explicitly place data and raw weights on the
-primary GPU; that wrapper does not move them automatically.
+primary GPU. With `channel_storage=:local`, CGNR and `NoNormalization()`,
+a CPU data matrix and raw weights are also supported.
 
 `recon_HOOp` receives raw weights `w` and constructs `Aᴴ diag(abs2(w)) A`.
 A direct optimized `normalOperator(op,D)` instead expects real, nonnegative
@@ -559,7 +566,7 @@ They use blocked FP64 Grams and the actual spatial Gram. Existing unweighted
 `global_basis_tol` calls retain their original implementation. Direct Shared methods
 reject post-validation compression and sampled rSVD options.
 
-`normal_method=:standard` preserves existing execution. Opt into `:batched`
+`normal_method=:standard` with empty options preserves existing execution. Opt into `:batched`
 for shared 3D Float32 CUDA factors with the optional NonuniformFFTs backend;
 `normal_coil_batch_size` may be 2, 4 or 8 (default 8). It uses Julia CUDA
 kernels and batched cuFFT, without native CUDA binaries or VkFFT. Both
@@ -569,8 +576,11 @@ not factors, FFT sizes or NUFFT support. Batch size trades memory for speed.
 `normal_options=(fft=:vkfft_pruned, native_ptx=..., vkfft_library=...,
 coefficient_cache_bytes=...)` explicitly selects native/pruned execution;
 resource files must already exist. The coefficient budget is per worker and
-zero disables caching. See `deps/pruned_fft/README.md` for local build
-and validation requirements.
+zero disables the optional batched cache. See `deps/pruned_fft/README.md` for local build
+and validation requirements. For pruned multi-GPU `:channel` execution, add
+`channel_storage=:local` to keep host masters and allocate only each worker's
+own coil maps alongside a full copy of the shared factors. This path also
+supports `gather=:cooperative` with a four-coil batch and a matching PTX.
 The parent owns this lazy backend even in `:single` mode; `close(op)` releases
 it. Bare adjoints still apply Aᴴ, with any weighting supplied by the caller.
 
@@ -677,7 +687,9 @@ function HighOrderLowRankOp(
     normal_sample_batch_size > 0 || throw(ArgumentError("normal_sample_batch_size must be positive"))
     normal_method in (:standard, :batched) || throw(ArgumentError("normal_method must be :standard or :batched"))
     normal_coil_batch_size > 0 || throw(ArgumentError("normal_coil_batch_size must be positive"))
-    validate_highorder_normal_options(normal_method, normal_options)
+    validate_highorder_normal_options(normal_method, normal_options, normal_distribution, normal_coil_batch_size)
+    local_channels = local_channel_storage(normal_options)
+    host_master = normal_distribution === :rank || local_channels
     normal_distribution === :readout && basis_layout !== :per_readout &&
         throw(ArgumentError("normal_distribution=:readout requires method=:per_readout"))
     per_readout_storage in (:gpu, :cpu, :regenerate) || throw(ArgumentError("per_readout_storage must be :gpu, :cpu, or :regenerate"))
@@ -755,6 +767,7 @@ function HighOrderLowRankOp(
     !use_joint_basis && (rsvd_distribution === :voxel || (rsvd_distribution === :auto && is_gpu && length(gpus) > 1 && rsvd_finalize === :gram && rsvd_backend === :kernel))
 
     if normal_distribution === :rank
+        isempty(normal_options) || validate_rank_pruned(T, (nX, nY, nZ), nSam*nDyn, normal_sample_batch_size)
         basis_layout === :shared && (use_distributed_rsvd || use_joint_adaptive_basis) || throw(ArgumentError(
             "normal_distribution=:rank requires shared, voxel-distributed rSVD or Direct Shared Global"))
     end
@@ -889,7 +902,7 @@ function HighOrderLowRankOp(
             resident_host_bytes = sizeof(csm_host) + sizeof(mask_idx_host) + sizeof(bf_host) +
                 sizeof(times_host) + sizeof(fieldmap_host) + sizeof(bf_err_host) + sizeof(kspha_err_host)
             result = joint_weighted_cur_spatial_basis(times_host, fieldmap_host, bf_err_host, kspha_err_host;
-                epsilon_H, arrayType, gpus, host_master=normal_distribution === :rank,
+                epsilon_H, arrayType, gpus, host_master,
                 rank_max=rank_cap, seed=rsvd_seed, chunk_size=rsvd_chunk, resident_host_bytes,
                 adaptive_options...)
         elseif dual_region
@@ -897,7 +910,7 @@ function HighOrderLowRankOp(
             all(k -> k in allowed, keys(adaptive_options)) ||
                 throw(ArgumentError("Unsupported dual-region adaptive_options. Supported keywords: $allowed"))
             result = joint_dual_region_spatial_basis(times_host, fieldmap_host, bf_err_host, kspha_err_host;
-                epsilon_H, arrayType, gpus, host_master=normal_distribution === :rank,
+                epsilon_H, arrayType, gpus, host_master,
                 rank_max=rank_cap, seed=rsvd_seed, verbose, chunk_size=rsvd_chunk, adaptive_options...)
         else
             result = joint_adaptive_spatial_basis(times_host, fieldmap_host, bf_err_host, kspha_err_host;
@@ -915,13 +928,12 @@ function HighOrderLowRankOp(
             error("Adaptive basis budget exhausted: $(result.failure_reason)")
         end
         if weighted_cur
-            # The audit checks these same spatial bytes. The rank backend
-            # keeps the host masters; only single/channel need a copy of Q.
+            # Host-backed executors deploy the audited spatial bytes on their workers.
             q, basis = result.q, result.S
         else
             q_host = eltype(result.q) === Complex{T} ? result.q : Complex{T}.(result.q)
-            q = normal_distribution === :rank ? q_host : arrayType(q_host)
-            target = normal_distribution === :rank ? Array : arrayType
+            q = host_master ? q_host : arrayType(q_host)
+            target = host_master ? Array : arrayType
             if result.S isa PackedSpatialBasis
                 stored = _packed_spatial_as_type(T, result.S)
                 basis = stored.payload isa target ? stored : _packed_spatial_to_backend(stored, target)
@@ -951,8 +963,8 @@ function HighOrderLowRankOp(
             no_add_check=shared_noadd_check, verbose)
         shared_rank = size(basis, 2)
         if is_gpu CUDA.device!(primary_gpu) end
-        q = normal_distribution === :rank ? Array(q) : (q isa arrayType ? q : arrayType(q))
-        basis = normal_distribution === :rank ? Array(basis) : (basis isa arrayType ? basis : arrayType(basis))
+        q = host_master ? Array(q) : (q isa arrayType ? q : arrayType(q))
+        basis = host_master ? Array(basis) : (basis isa arrayType ? basis : arrayType(basis))
         isnothing(shared_basis_report) || (shared_basis_report[] = sampled_report)
     elseif use_distributed_rsvd
         q_host, basis_host, shared_rank, shared_errors = let
@@ -1048,8 +1060,8 @@ function HighOrderLowRankOp(
         end
         if verbose @info("Multi-GPU rSVD workspace released", setup_gpus=gpus, operator_gpu=primary_gpu) end
         CUDA.device!(primary_gpu)
-        q = normal_distribution === :rank ? q_host : arrayType(q_host)
-        basis = normal_distribution === :rank ? basis_host : arrayType(basis_host)
+        q = host_master ? q_host : arrayType(q_host)
+        basis = host_master ? basis_host : arrayType(basis_host)
     else
         if is_gpu
             CUDA.device!(primary_gpu)
@@ -1147,11 +1159,11 @@ function HighOrderLowRankOp(
     owned_workspace = weighted_cur && is_gpu ? CuVector{Complex{T}}[] : nothing
     try
         if is_gpu CUDA.device!(primary_gpu) end
-        if weighted_cur && is_gpu && normal_distribution !== :rank
+        if weighted_cur && is_gpu && !host_master
             q = CuArray(q)
         end
-        csm = normal_distribution === :rank ? csm_host : arrayType(csm_host)
-        mask_idx = normal_distribution === :rank ? mask_idx_host : arrayType(mask_idx_host)
+        csm = host_master ? csm_host : arrayType(csm_host)
+        mask_idx = host_master ? mask_idx_host : arrayType(mask_idx_host)
     
         if verbose && basis_layout === :shared
             @info("Shared spatial basis complete", rank=shared_rank, max_error=maximum(shared_errors), mean_error=sum(shared_errors) / length(shared_errors))
@@ -1167,10 +1179,18 @@ function HighOrderLowRankOp(
         # exp(+i2π k⋅r), so the physical first-order coefficients must be negated
         # and normalized independently by each voxel spacing.
         nfft_traj = -Array{T,3}(kspha[nfft_term_range, :, :]) .* reshape(voxel_spacing, :, 1, 1)
-        if normal_distribution === :rank
+        if host_master
+            if local_channels
+                q isa Matrix || (q = Array(q))
+                basis isa Union{Matrix,PackedSpatialBasis} || (basis = Array(basis))
+            end
             fold_rank_shared_phases!(q, kspha, nfft_traj, MatrixSize, nVox, nfft_center_correction)
+            if local_channels
+                return channel_shared_operator(q, basis, csm, mask_idx, nfft_traj, Tuple(MatrixSize), L_rank;
+                    gpus, coil_batch_size=normal_coil_batch_size, options=normal_options, verbose)
+            end
             return rank_shared_operator(q, basis, csm, mask_idx, nfft_traj, Tuple(MatrixSize), L_rank;
-                gpus, sample_batch_size=normal_sample_batch_size, verbose)
+                gpus, sample_batch_size=normal_sample_batch_size, options=normal_options, verbose)
         end
         nfft_nodes = reshape(nfft_traj, length(nfft_term_range), nSam * nDyn) # dyn1 [all samples]、dyn2 [all samples] ……
         readout_cache = nothing
@@ -1295,6 +1315,7 @@ end
 
 function prod!(y::AbstractVector{Complex{T}}, op::HighOrderLowRankOp{T}, x::AbstractVector{Complex{T}}) where T
     op.normal_backend.distribution === :rank && return rank_shared_forward!(y, op, x)
+    local_channel_storage(op.normal_backend.options) && return channel_shared_forward!(y, op, x)
     ensure_per_readout_cache!(op)
 
     workspace  = op.workspace
@@ -1365,6 +1386,7 @@ end
 
 function ctprod!(x::AbstractVector{Complex{T}}, op::HighOrderLowRankOp{T}, y::AbstractVector{Complex{T}}) where T
     op.normal_backend.distribution === :rank && return rank_shared_adjoint!(x, op, y)
+    local_channel_storage(op.normal_backend.options) && return channel_shared_adjoint!(x, op, y)
     ensure_per_readout_cache!(op)
 
     # A solver normally builds the multi-GPU normal backend before its initial

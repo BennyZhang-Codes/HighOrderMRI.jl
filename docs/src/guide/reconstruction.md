@@ -142,7 +142,9 @@ image = recon_HOOp(
 )
 ```
 
-For `HighOrderLowRankOp`, channel/readout backends start on the first normal request; rank execution can also start on a forward or adjoint request. By default, `recon_HOOp` releases this backend in a `finally` block after the solve. Set `release_backend=false` only when the same operator and backend will be reused immediately, and call `close(op)` after the final solve.
+For `HighOrderLowRankOp`, the first normal request starts the workers.
+Rank distribution and [local coil storage](/guide/multi-gpu#local-coil-storage)
+can also start them on a forward or adjoint request. By default, `recon_HOOp` releases this backend in a `finally` block after the solve. Set `release_backend=false` only when the same operator and backend will be reused immediately, and call `close(op)` after the final solve.
 
 The data normal is Hermitian positive semidefinite, not necessarily positive
 definite. Undersampling and masked-out image columns can create a nullspace.

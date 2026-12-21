@@ -132,10 +132,10 @@ $$
 
 The sample-domain sketches and small Gram contributions are reduced on the host.
 Large spatial factors and the incremental shared basis remain voxel distributed
-during setup. The completed shared factors are gathered into host arrays. For
-`:single` and `:channel` GPU execution they are then placed on the primary GPU;
-`:rank` retains the complete factor masters in host RAM and uploads only each
-worker's rank columns when its execution backend is first needed.
+during setup. The completed shared factors are gathered into host arrays. By
+default, `:single` and `:channel` then place them on the primary GPU.
+Rank distribution and [local coil storage](#local-coil-storage) retain the
+masters in host RAM. Rank workers upload only their own columns.
 
 Explicit `rsvd_distribution=:voxel` requires CUDA, a nonempty list of unique GPU IDs,
 `rsvd_finalize=:gram`, and `rsvd_backend=:kernel` or `:chunked`.
@@ -184,13 +184,13 @@ A^H W^H W A x
 $$
 
 The input image is broadcast through host memory, and the workers' image
-contributions are summed and returned to the primary GPU. The backend is created
+contributions are summed and returned to the primary GPU. By default the backend is created
 lazily on the first normal-operator request. Once it exists, shared-basis GPU
 adjoints also reuse the channel workers, including the solver's initial
 right-hand side. A standalone adjoint before backend creation uses the primary
 GPU.
 
-On the primary worker, full shared factors are views of the source operator's
+By default, the primary worker uses views of the source operator's
 storage; the other workers receive copies. Coil maps are partitioned. Adding
 workers therefore reduces coil-map storage per worker but does not reduce the
 full shared-factor storage required on each GPU. For independent per-readout
@@ -213,6 +213,45 @@ for the extension/backend distinction, initialization example and supported
 combinations. Readout sampling, Q refitting and weighted final compression
 are separate construction options; keep them fixed when measuring execution
 speedups.
+
+### Local coil storage
+
+For large 3D problems, the complete coil maps and a separate single-transform
+plan can consume much of the primary GPU's memory. With `channel_storage=:local`,
+the parent keeps the shared factors, mask and coil maps on the host. Each
+worker, including the primary, uploads all modes and just its assigned coil
+maps. Both dense and Packed24 spatial factors are supported. Each card must
+still fit the full factors, FFT workspace, interpolation tables and local data.
+
+Select the [NonuniformFFTs backend and build the native resources](/reference/highorderlowrankop#experimental-pruned-fft-combination)
+first. For a 3D Float32 shared operator, add these execution settings to the
+existing constructor keywords. The resource paths below refer to local build
+outputs.
+
+```julia
+native = (fft=:vkfft_pruned, channel_storage=:local,
+          native_ptx=ENV["HIGHORDERMRI_NATIVE_PTX"],
+          vkfft_library=ENV["HIGHORDERMRI_VKFFT_LIBRARY"],
+          coefficient_cache_bytes=8 << 30)
+cooperative = (; native..., gather=:cooperative)
+execution = (; arrayType=CuArray, gpus=[0, 1], normal_distribution=:channel,
+             normal_method=:batched, normal_coil_batch_size=4,
+             normal_options=cooperative)
+op = HighOrderLowRankOp(grid, kspha, times; fieldmap, csm, mask, execution...)
+```
+
+Use `normal_options=native` for the original gather. The cooperative version
+assigns four threads to each sample within a coil. The four coils in the
+FFT batch use separate CUDA blocks and share one point table per worker.
+The scatter is unchanged. The coefficient
+budget applies only to the scatter cache. It does not cap total memory.
+
+A forward, adjoint or normal call can start the workers. A bare adjoint
+applies no sample weights. The first normal call fixes the weights until the
+backend is released. With CGNR and `NoNormalization()`, [`recon_HOOp`](/reference/recon-hoop)
+also accepts raw data and weights on the CPU. Workers weight their own coils
+and sum the backprojections on the host. The solver vectors stay on the
+primary GPU.
 
 ## Rank-distributed shared execution
 
@@ -306,12 +345,52 @@ NonuniformFFTs backend supports variable-length sample batches. If that optional
 environment, select it before creating the operator:
 
 ```julia
-using AbstractNFFTs, NonuniformFFTs
+using HighOrderMRI, AbstractNFFTs, NonuniformFFTs
 AbstractNFFTs.set_active_backend!(NonuniformFFTs.backend())
 ```
 
 This selection applies to subsequently created plans. It does not update an
 existing operator's plans.
+
+### Pruned FFT on rank workers
+
+With enough memory, set `normal_sample_batch_size=nSam*nDyn` to process every
+ADC of a coil in one batch. Each mode then needs one forward and one adjoint
+FFT per coil in a normal product. This setting also works with the standard
+rank path.
+
+For 3D Float32 shared factors, the optional NonuniformFFTs 0.9.6 CUDA path can
+reuse the worker's FFT grid, fuse the masked image operations with padding and
+cropping, and share one interpolation table between both directions. Build the
+[native resources](/reference/highorderlowrankop#experimental-pruned-fft-combination)
+and select the backend after loading HighOrderMRI. For an existing W-CUR
+problem with at least two visible GPUs and an image `x` on GPU 0, use
+
+```julia
+using HighOrderMRI, CUDA, AbstractNFFTs, NonuniformFFTs
+AbstractNFFTs.set_active_backend!(NonuniformFFTs.backend())
+
+resources = "/path/to/resources"
+op = HighOrderLowRankOp(grid, kspha, times; fieldmap, csm, mask,
+    arrayType=CuArray, gpus=[0, 1], method=:direct_shared, strategy=:global,
+    policy=:weighted_cur, epsilon_H=0.01, adaptive_options=(; spatial_storage=:packed24),
+    normal_distribution=:rank, normal_method=:standard,
+    normal_sample_batch_size=length(times),
+    normal_options=(fft=:vkfft_pruned,
+        native_ptx=joinpath(resources, "highorder_native.ptx"),
+        vkfft_library=joinpath(resources, "libhighorder_vkfft.so")))
+signal = try
+    op * vec(x)
+finally
+    close(op)
+end
+```
+
+The point table covers the original ADC order and a fixed grid. Changing
+the nodes between batches would invalidate it. For smaller batches, omit
+`normal_options`. Each worker needs about 80 bytes per ADC and 12 bytes per
+masked voxel for the tables, plus tile indices, temporary storage, the
+NUFFT plan and the usual rank buffers. Check each device separately.
 
 ### Minimal rank example
 
@@ -400,8 +479,9 @@ require identical sample weights for every coil.
 `recon_HOOp` releases the low-rank owned backend in a `finally` block by
 default, including on a reconstruction exception. With
 `recon_HOOp(...; release_backend=false)`, the backend remains available for reuse
-with the same operator and weights. After direct forward/adjoint use in rank
-mode, or after direct normal use, release resources explicitly:
+with the same operator and weights. After direct forward or adjoint use in
+rank mode or with local coil storage, or after direct normal use, release
+resources explicitly.
 
 ```julia
 close(op)
@@ -410,7 +490,7 @@ release_highorder_normal_backend!(op)
 ```
 
 The release stops workers and releases their device arrays and plans. Host
-factor masters remain owned by a rank operator; dropping the operator and other
+factor masters remain with rank and local coil operators; dropping the operator and other
 references makes those arrays eligible for garbage collection. A later use of
 the parent operator recreates its backend lazily. For distributed modes and
 batched `:single` execution, release the backend before requesting a normal

@@ -37,4 +37,5 @@ include("HighOrderLowRankOp.jl")    # LowRank family construction and products
 include("LowRank/batched_normal_operator.jl")
 include("LowRank/multi_gpu_normal_operator.jl")
 include("LowRank/rank_sharded_shared.jl")
+include("LowRank/channel_sharded_shared.jl")
 include("Explicit/multi_gpu_operator.jl")

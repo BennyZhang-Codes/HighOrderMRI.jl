@@ -65,11 +65,12 @@ function Base.:*(transform::PrunedFFTTransform,buffer::CuArray{ComplexF32,4})
     return buffer
 end
 
-mutable struct PrunedHighOrderExecution{M,F,A}
+mutable struct PrunedHighOrderExecution{M,F,A,T}
     fft::PrunedFFTPlan
     native_module::M
     gather::F
     spread::F
+    point_table::T
     metadata::A
     zero_tiles::CuVector{Int32}
     image_to_fft::CuVector{Int32}
@@ -78,23 +79,40 @@ mutable struct PrunedHighOrderExecution{M,F,A}
     released::Bool
 end
 
-function Base.close(execution::PrunedHighOrderExecution)
-    execution.released && return nothing
-    execution.released = true
+function release_pruned_resources!(fft,native_module,point_table,buffers...)
     # The owning worker synchronizes before release. finalize removes the
     # CuModule finalizer too, so its module is not unloaded a second time.
     try
-        close(execution.fft)
+        isnothing(fft) || close(fft)
     finally
         try
-            finalize(execution.native_module)
+            isnothing(native_module) || finalize(native_module)
         finally
-            CUDA.unsafe_free!(execution.metadata)
-            CUDA.unsafe_free!(execution.zero_tiles)
-            CUDA.unsafe_free!(execution.image_to_fft)
-            CUDA.unsafe_free!(execution.image_to_mask)
+            if !isnothing(point_table)
+                CUDA.unsafe_free!(point_table.records)
+                CUDA.unsafe_free!(point_table.tiles)
+            end
+            for a in buffers
+                isnothing(a) || CUDA.unsafe_free!(a)
+            end
         end
     end
+    return nothing
+end
+
+function Base.close(execution::PrunedHighOrderExecution)
+    execution.released && return nothing
+    CUDA.context!(execution.fft.context) do
+        execution.released = true
+        release_pruned_resources!(execution.fft,execution.native_module,execution.point_table,
+            execution.metadata,execution.zero_tiles,execution.image_to_fft,execution.image_to_mask)
+    end
+    return nothing
+end
+
+function check_pruned_execution(execution)
+    execution.released && error("Experimental pruned execution was released")
+    CUDA.context() == execution.fft.context || throw(ArgumentError("pruned execution used on the wrong CUDA context"))
     return nothing
 end
 
@@ -137,14 +155,26 @@ function kernel_pruned_coefficients!(out,ids,origins,windows,nt,dims)
     return nothing
 end
 
-function pruned_batched_plan(plan,starts,windows,ids,chunks,mask_idx,grid_size,options,::Val{B}) where {B}
+function pruned_batched_plan(plan,starts,windows,ids,chunks,mask_idx,grid_size,options,::Val{B}; point_ids=nothing) where {B}
     dims = size(first(plan.data.us))
     nt,nf = size(starts,1),prod(dims)
     nf*B < typemax(Int32) && nt*B < typemax(Int32) || throw(ArgumentError("native pruned indices exceed Int32"))
     18nt <= typemax(Int32) || throw(ArgumentError("native pruned window indices exceed Int32"))
+    cooperative = get(options,:gather,:native) === :cooperative
+    if cooperative
+        B == 4 || throw(ArgumentError("cooperative gather requires a four-coil batch"))
+        validate_pruned_point_table(plan,dims,nt)
+        length(first(plan.points)) == nt || throw(DimensionMismatch("cooperative gather point count changed"))
+    end
     cache_bytes = 12length(ids)*sizeof(Float32)
     cached = cache_bytes <= get(options,:coefficient_cache_bytes,0)
     !cached || 12length(ids) <= typemax(Int32) || throw(ArgumentError("native pruned coefficient indices exceed Int32"))
+    if (cached || cooperative) && H.local_channel_storage(options)
+        reusable = coalesce(CUDA.cached_memory() - CUDA.used_memory(), 0)
+        table_bytes = (cached ? cache_bytes : 0) + (cooperative ? 80nt : 0)
+        table_bytes <= CUDA.free_memory() + reusable ||
+            throw(ArgumentError("insufficient device memory for the requested interpolation tables"))
+    end
     cpu_starts = Array(starts)
     tiles = cld.(dims,4)
     origins = Vector{UInt16}(undef,length(ids))
@@ -168,26 +198,31 @@ function pruned_batched_plan(plan,starts,windows,ids,chunks,mask_idx,grid_size,o
         chunks[i,4] == 1 && (needed[chunks[i,3]] = false)
     end
     metadata = if cached
+        point_ids === nothing && (point_ids = CuArray(ids))
         coefficients = CuArray{Float32}(undef,12length(ids))
         @cuda threads=256 blocks=cld(length(coefficients),256) kernel_pruned_coefficients!(
-            coefficients,CuArray(ids),gpu_origins,windows,nt,dims)
+            coefficients,point_ids,gpu_origins,windows,nt,dims)
+        CUDA.unsafe_free!(gpu_origins)
         coefficients
     else
         gpu_origins
     end
-    image_to_fft = CUDA.zeros(Int32,prod(grid_size))
-    image_to_mask = CUDA.zeros(Int32,prod(grid_size))
-    @cuda threads=256 blocks=cld(prod(grid_size),256) kernel_pruned_image_maps!(
-        image_to_fft,image_to_mask,plan.index_map,mask_idx,grid_size,dims)
-    left,right = pruned_zero_intervals(plan)
-    fft = PrunedFFTPlan(plan.data.buffer,options.vkfft_library,left,right)
-    native_module = nothing
+    image_to_fft = image_to_mask = fft = native_module = zero_tiles = point_table = nothing
     try
+        image_to_fft = CUDA.zeros(Int32,prod(grid_size))
+        image_to_mask = CUDA.zeros(Int32,prod(grid_size))
+        @cuda threads=256 blocks=cld(prod(grid_size),256) kernel_pruned_image_maps!(
+            image_to_fft,image_to_mask,plan.index_map,mask_idx,grid_size,dims)
+        left,right = pruned_zero_intervals(plan)
+        fft = PrunedFFTPlan(plan.data.buffer,options.vkfft_library,left,right)
         native_module = CD.CuModule(read(options.native_ptx,String))
-        gather = CD.CuFunction(native_module,"native_gather_u9_$B")
+        gather = CD.CuFunction(native_module,cooperative ? "native_gather4_batch" : "native_gather_u9_$B")
         spread = CD.CuFunction(native_module,cached ? "native_spread_coeffs_$B" : "native_spread_$B")
-        execution = PrunedHighOrderExecution(fft,native_module,gather,spread,metadata,
-            CuArray(Int32.(findall(needed))),image_to_fft,image_to_mask,cached ? cache_bytes : 0,false)
+        zero_tiles = CuArray(Int32.(findall(needed)))
+        # Unsorted plan points are in sample order. Only the native scatter uses the block permutation.
+        cooperative && (point_table = rank_point_table(plan,dims,nt))
+        execution = PrunedHighOrderExecution(fft,native_module,gather,spread,point_table,metadata,
+            zero_tiles,image_to_fft,image_to_mask,cached ? cache_bytes : 0,false)
         data = BatchedFFTData{3,B,typeof(plan.data.ks),typeof(plan.data.us),typeof(plan.data.buffer),PrunedFFTTransform,PrunedFFTTransform}(
             plan.data.ks,plan.data.us,plan.data.buffer,PrunedFFTTransform(fft,-1),PrunedFFTTransform(fft,1))
         transformed = NonuniformFFTs.PlanNUFFT(plan.kernels,plan.backend,plan.kernel_evalmode,plan.σ,
@@ -195,8 +230,7 @@ function pruned_batched_plan(plan,starts,windows,ids,chunks,mask_idx,grid_size,o
             plan.point_transform_fold,plan.cpu_use_atomics)
         return transformed,execution
     catch
-        close(fft)
-        native_module === nothing || finalize(native_module)
+        release_pruned_resources!(fft,native_module,point_table,metadata,zero_tiles,image_to_fft,image_to_mask)
         rethrow()
     end
 end
@@ -214,7 +248,7 @@ function kernel_pruned_pad!(buffer,x,basis,r,csm,c0,image_to_fft,image_to_mask,b
 end
 
 function pad_batch!(workspace::BatchedHighOrderNormalWorkspace{B},x,r,c0,execution::PrunedHighOrderExecution) where {B}
-    execution.released && error("Experimental pruned execution was released")
+    check_pruned_execution(execution)
     nf = length(workspace.plan.data.buffer) ÷ B
     @cuda threads=256 blocks=cld(length(execution.image_to_fft),256) kernel_pruned_pad!(
         workspace.plan.data.buffer,x,workspace.basis,r,workspace.csm,c0,
@@ -232,15 +266,24 @@ function kernel_native_accumulate!(channel,samples,q,r,nt)
 end
 
 function gather_batch!(workspace::BatchedHighOrderNormalWorkspace{B},r,execution::PrunedHighOrderExecution) where {B}
+    check_pruned_execution(execution)
     p = workspace.plan
     nx,ny,nz = size(first(p.data.us))
     nt,nf = size(workspace.q,1),nx*ny*nz
-    types = Tuple{CD.CuPtr{ComplexF32},CD.CuPtr{ComplexF32},CD.CuPtr{Int32},CD.CuPtr{Float32},CD.CuPtr{Int32},
-        Int32,Int32,Int32,Int32,Int32,Float32}
     prefactor = Float32(prod(map(NonuniformFFTs.Kernels.gridstep,p.kernels)))
-    CD.cudacall(execution.gather,types,workspace.samples,p.data.buffer,workspace.starts,
-        workspace.windows,workspace.permutation,Int32(nx),Int32(ny),Int32(nz),Int32(nt),Int32(nf),prefactor;
-        threads=128,blocks=cld(nt*8,128),stream=CUDA.stream())
+    table = execution.point_table
+    if isnothing(table)
+        types = Tuple{CD.CuPtr{ComplexF32},CD.CuPtr{ComplexF32},CD.CuPtr{Int32},CD.CuPtr{Float32},CD.CuPtr{Int32},
+            Int32,Int32,Int32,Int32,Int32,Float32}
+        CD.cudacall(execution.gather,types,workspace.samples,p.data.buffer,workspace.starts,
+            workspace.windows,workspace.permutation,Int32(nx),Int32(ny),Int32(nz),Int32(nt),Int32(nf),prefactor;
+            threads=128,blocks=cld(nt*8,128),stream=CUDA.stream())
+    else
+        types = Tuple{RankGridArgs.parameters...,Float32,Int32}
+        CD.cudacall(execution.gather,types,workspace.samples,p.data.buffer,table.records,table.tiles,
+            Int32(nx),Int32(ny),Int32(nz),prefactor,Int32(nt);
+            threads=256,blocks=(length(table.tiles),B),stream=CUDA.stream())
+    end
     @cuda threads=256 blocks=cld(nt*B,256) kernel_native_accumulate!(workspace.channel,workspace.samples,workspace.q,r,nt)
     return nothing
 end
@@ -262,6 +305,7 @@ function kernel_pruned_clear!(buffer,tiles,dims,nf,::Val{B}) where {B}
 end
 
 function spread_batch!(workspace::BatchedHighOrderNormalWorkspace{B},execution::PrunedHighOrderExecution) where {B}
+    check_pruned_execution(execution)
     p = workspace.plan
     nx,ny,nz = size(first(p.data.us))
     nt,nf,nc = size(workspace.q,1),nx*ny*nz,size(workspace.chunks,1)

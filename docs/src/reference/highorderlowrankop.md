@@ -207,7 +207,7 @@ provide another `backend` value. Loading the extension alone leaves
 | `normal_method` | Evaluate completed factors with standard or batched kernels. | `:standard` |
 | `AbstractNFFTs.set_active_backend!` | Choose the NUFFT library. | Existing active backend. |
 
-`normal_method=:standard` keeps existing execution. `normal_method=:batched`
+`normal_method=:standard` with empty options keeps existing execution. `normal_method=:batched`
 opts into Julia CUDA kernels and batched cuFFT for 3D Float32 shared factors,
 with either Incremental Shared or Direct Shared construction. Load the optional backend first:
 
@@ -227,19 +227,19 @@ Then pass `normal_method=:batched, normal_coil_batch_size=8` to
 `HighOrderLowRankOp`. Coil batches 2, 4 and 8 are supported, including a partial
 last batch. Larger batches use more memory. `normal_distribution=:single`
 uses one GPU; `:channel` retains the existing multi-GPU coil partition.
-CPU, 2D, Float64, independent-readout and rank-sharded evaluation continue to
-use the standard path. Explicitly requesting an unsupported batched
+CPU, 2D, Float64, independent-readout and rank-sharded evaluation do not
+support coil batching. Explicitly requesting an unsupported batched
 configuration throws an error.
 
 The extension is version-bound to the tested NonuniformFFTs 0.9.6 internals.
 It does not change the selected backend globally, trajectory nodes, logical
-FFT sizes, NUFFT support or factors. It uses no native CUDA binaries or VkFFT.
-The initial normal request owns its workspaces through the existing parent;
-`close(op)` releases them, including batched single-GPU execution. Bare
-adjoints never apply the normal weights again. Floating-point accumulation
-order may differ from the standard implementation. The parent's ordinary
-forward remains on its existing path; a bare adjoint reuses the batched workers
-only after the first normal request initializes them.
+FFT sizes, NUFFT support or factors. With `normal_options=(;)`, coil batching
+uses Julia CUDA kernels and cuFFT. The first normal request initializes the
+batched workers. The parent owns their workspaces and releases them on
+`close(op)`, including single-GPU execution. In this mode the ordinary forward
+keeps its existing path. A bare adjoint reuses initialized workers without
+applying normal weights. Floating-point accumulation order may differ from
+the standard implementation.
 
 For existing 3D Float32 inputs, execution-only opt-in looks like:
 
@@ -292,6 +292,23 @@ resources and unsupported configurations throw errors. The experiment requires
 local compiled resources; it is not a portable binary distribution. It is
 independent of factor construction and remains disabled by default.
 
+For `normal_distribution=:channel`, add `channel_storage=:local` to the above
+options to keep host masters and distribute the coil maps before evaluation.
+The parent starts workers on the first forward, adjoint or normal request.
+With `normal_coil_batch_size=4`, the additional option `gather=:cooperative`
+uses four threads per ADC. Rebuild the PTX for this kernel. Omitting `gather`
+keeps the original batched gather. The additional point table stores two
+indices and 18 Float32 values per ADC plus tile descriptors per worker.
+See [local coil storage](/guide/multi-gpu#local-coil-storage).
+
+With `normal_distribution=:rank` and `normal_method=:standard`, pass the same
+three resource settings (`fft`, `native_ptx`, `vkfft_library`) and omit
+`coefficient_cache_bytes`. Rebuild older PTX files to include both rank kernels.
+This path runs one coil at a time. It requires a full ADC batch, a 3D Float32
+NonuniformFFTs 0.9.6 CUDA plan with half-support 3 and at least 13 oversampled
+points per axis. The first forward, adjoint or normal operation initializes
+the worker resources. [Example and memory costs](/guide/multi-gpu#pruned-fft-on-rank-workers)
+
 ### Why rank execution must combine forward contributions
 
 Coil groups contain independent observation rows, so their normal contributions
@@ -323,12 +340,13 @@ batch. See [sample batching](/guide/multi-gpu#sample-batching-and-memory) for th
 backend-specific limitation. Reducing a batch cap therefore is not sufficient
 to establish that the complete problem fits in GPU memory.
 
-In rank mode, `op.q`, `op.basis` and `op.csm` are host matrices, while solver
-storage is on the primary GPU. Consequently, allocating `op * x` returns a host
-vector in this mode. Use `mul!` with an appropriately sized GPU output, or
-transfer the result before reconstruction. CUDA LowRank reconstruction requires
-the data matrix and raw weight vector on the primary GPU; `recon_HOOp` does not
-move them automatically. It returns a CPU image.
+Rank distribution and [local coil storage](/guide/multi-gpu#local-coil-storage)
+keep `op.q`, `op.basis` and `op.csm` on the host and solver vectors on the
+primary GPU. In both modes `op * x` returns a host vector. Use `mul!` for a
+preallocated GPU output. Supply raw weights and data on the primary GPU for
+CUDA reconstruction. With local coil storage, CGNR and `NoNormalization()`,
+[`recon_HOOp`](/reference/recon-hoop) also accepts a CPU data matrix and raw
+weight vector. It returns a CPU image.
 
 ## Release owned resources
 
