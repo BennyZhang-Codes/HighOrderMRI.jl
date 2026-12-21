@@ -148,8 +148,10 @@ end
 @inline periodic_window_index(value,size) =
     ifelse(value<1,value+size,ifelse(value>size,value-size,value))
 
-function H.highorder_batched_workspace(plan::NonuniformFFTs.NFFTPlan{Float32,3},
-    q,basis,csm,weights2,mask_idx,grid_size,batch; options=(;),
+# Local-channel workers can finish planning and retire scratch storage before
+# allocating their complete factor copies. The bound workspace owns the cache.
+function H.prepare_highorder_batched_workspace(plan::NonuniformFFTs.NFFTPlan{Float32,3},
+    nt,mask_idx,grid_size,batch; options=(;),
 )
     batch in (2,4,8) || throw(ArgumentError("batched coil size must be 2, 4 or 8"))
     p = plan.p
@@ -160,7 +162,7 @@ function H.highorder_batched_workspace(plan::NonuniformFFTs.NFFTPlan{Float32,3},
     dims = size(first(p.data.us))
     minimum(dims) >= 2M || throw(ArgumentError("batched FFT axes must cover the interpolation stencil"))
     maximum(dims) <= 2^24 || throw(ArgumentError("batched point offsets exceed exact Float32 integer range"))
-    nt,nv = size(q,1),length(mask_idx)
+    nv = length(mask_idx)
     nt < typemax(Int32) || throw(ArgumentError("batched sample indices exceed Int32"))
     starts = CUDA.zeros(Int32,nt,3)
     windows = CUDA.zeros(Float32,nt,2M,3)
@@ -175,20 +177,29 @@ function H.highorder_batched_workspace(plan::NonuniformFFTs.NFFTPlan{Float32,3},
     phi = map(NonuniformFFTs.fourier_coefficients,p.kernels)
     @cuda threads=256 blocks=cld(nv,256) kernel_spatial_maps!(mask_to_fft,fft_to_mask,
         deconvolution,mask_idx,p.index_map,phi,grid_size,dims,nv)
+    point_ids = CuArray(ids)
     batched = batched_fft_plan(p,Val(batch); plan_transforms=!experimental)
     execution = nothing
     try
         if experimental
             M == 3 || throw(ArgumentError("experimental pruned execution requires NUFFT half-support 3"))
-            batched, execution = pruned_batched_plan(batched, starts, windows, ids, chunks, mask_idx, grid_size, options, Val(batch))
+            batched, execution = pruned_batched_plan(batched, starts, windows, ids, chunks, mask_idx, grid_size, options, Val(batch); point_ids)
         end
-        return BatchedHighOrderNormalWorkspace{batch,M,typeof(batched),typeof(execution),typeof(basis)}(batched,q,basis,csm,weights2,
-            CUDA.zeros(ComplexF32,nt,batch),CUDA.zeros(ComplexF32,nt,batch),
-            mask_to_fft,fft_to_mask,deconvolution,starts,windows,permutation,CuArray(ids),CuArray(chunks),execution)
+        return (; batched, execution, batch, M, mask_to_fft, fft_to_mask, deconvolution,
+            starts, windows, permutation, point_ids, chunks=CuArray(chunks))
     catch
         execution === nothing || close(execution)
         rethrow()
     end
+end
+
+function H.bind_highorder_batched_workspace(cache,q,basis,csm,weights2)
+    (; batched, execution, batch, M, mask_to_fft, fft_to_mask, deconvolution,
+        starts, windows, permutation, point_ids, chunks) = cache
+    nt = size(q,1)
+    return BatchedHighOrderNormalWorkspace{batch,M,typeof(batched),typeof(execution),typeof(basis)}(
+        batched,q,basis,csm,weights2,CUDA.zeros(ComplexF32,nt,batch),CUDA.zeros(ComplexF32,nt,batch),
+        mask_to_fft,fft_to_mask,deconvolution,starts,windows,permutation,point_ids,chunks,execution)
 end
 
 function kernel_batched_pad!(buffer,x,basis,r,csm,c0,fft_to_mask,beta,nf,C,::Val{B}) where {B}

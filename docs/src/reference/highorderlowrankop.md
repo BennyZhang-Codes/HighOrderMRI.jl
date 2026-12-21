@@ -292,6 +292,15 @@ resources and unsupported configurations throw errors. The experiment requires
 local compiled resources; it is not a portable binary distribution. It is
 independent of factor construction and remains disabled by default.
 
+For `normal_distribution=:channel`, add `channel_storage=:local` to the above
+options to keep host masters and distribute the coil maps before evaluation.
+The parent starts workers on the first forward, adjoint or normal request.
+With `normal_coil_batch_size=4`, the additional option `gather=:cooperative`
+uses four threads per ADC. Rebuild the PTX for this kernel. Omitting `gather`
+keeps the original batched gather. The additional point table stores two
+indices and 18 Float32 values per ADC plus tile descriptors per worker.
+See [local coil storage](/guide/multi-gpu#local-coil-storage).
+
 With `normal_distribution=:rank` and `normal_method=:standard`, pass the same
 three resource settings (`fft`, `native_ptx`, `vkfft_library`) and omit
 `coefficient_cache_bytes`. Rebuild older PTX files to include both rank kernels.
@@ -331,12 +340,13 @@ batch. See [sample batching](/guide/multi-gpu#sample-batching-and-memory) for th
 backend-specific limitation. Reducing a batch cap therefore is not sufficient
 to establish that the complete problem fits in GPU memory.
 
-In rank mode, `op.q`, `op.basis` and `op.csm` are host matrices, while solver
-storage is on the primary GPU. Consequently, allocating `op * x` returns a host
-vector in this mode. Use `mul!` with an appropriately sized GPU output, or
-transfer the result before reconstruction. CUDA LowRank reconstruction requires
-the data matrix and raw weight vector on the primary GPU; `recon_HOOp` does not
-move them automatically. It returns a CPU image.
+Rank distribution and [local coil storage](/guide/multi-gpu#local-coil-storage)
+keep `op.q`, `op.basis` and `op.csm` on the host and solver vectors on the
+primary GPU. In both modes `op * x` returns a host vector. Use `mul!` for a
+preallocated GPU output. Supply raw weights and data on the primary GPU for
+CUDA reconstruction. With local coil storage, CGNR and `NoNormalization()`,
+[`recon_HOOp`](/reference/recon-hoop) also accepts a CPU data matrix and raw
+weight vector. It returns a CPU image.
 
 ## Release owned resources
 

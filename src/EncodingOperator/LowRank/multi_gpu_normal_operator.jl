@@ -48,6 +48,7 @@ mutable struct MultiGPUHighOrderNormalState{
     nVox          :: Int
     nGrid         :: Int
     mask_idx      :: CuVector{Int32}
+    mask_host     :: Union{Nothing,Vector{Int32}}
     primary_input :: CuVector{Complex{T}}
     primary_sum   :: CuVector{Complex{T}}
     host_input    :: Vector{Complex{T}}
@@ -408,23 +409,24 @@ end
 
 
 function multi_gpu_highorder_adjoint!(
-    output::CuVector{Complex{T}},
+    output::Union{StridedVector{Complex{T}},CuVector{Complex{T}}},
     state::MultiGPUHighOrderNormalState{T},
-    data::CuVector{Complex{T}},
+    data::Union{StridedVector{Complex{T}},CuVector{Complex{T}}};
+    weighted_rhs::Bool=false,
 ) where {T}
     state.released && error("Multi-GPU adjoint backend was released")
     state.distribution === :readout && return multi_gpu_highorder_adjoint!(
         output, state, data, first(state.shards).csm)
-    length(output) == state.nGrid || throw(DimensionMismatch("adjoint output has the wrong length"))
+    length(output) == state.nGrid || (state.mask_host !== nothing && length(output) == state.nVox) ||
+        throw(DimensionMismatch("adjoint output has the wrong length"))
     nPoint = size(first(state.shards).q, 1)
     nChannel = sum(length(shard.channels) for shard in state.shards)
     length(data) == nPoint * nChannel || throw(DimensionMismatch("adjoint data has the wrong length"))
-    CUDA.deviceid(CUDA.device(output)) == state.primary_gpu ||
-        throw(ArgumentError("adjoint output must reside on the primary GPU"))
-    CUDA.deviceid(CUDA.device(data)) == state.primary_gpu ||
-        throw(ArgumentError("adjoint data must reside on the primary GPU"))
-    CUDA.device!(state.primary_gpu)
-    if length(state.workers) == 1 && first(state.shards).batched_workspace !== nothing
+    output isa CuArray || state.mask_host !== nothing || throw(ArgumentError("expected a CUDA adjoint output"))
+    check_channel_device(state, output)
+    check_channel_device(state, data)
+    if !weighted_rhs && data isa CuArray && output isa CuArray && length(output) == state.nGrid &&
+        length(state.workers) == 1 && first(state.shards).batched_workspace !== nothing
         CUDA.synchronize()
         completed = Vector{Nothing}(undef, 1)
         run_on_workers!(completed, state.workers; phase=:adjoint_operator) do i
@@ -439,34 +441,29 @@ function multi_gpu_highorder_adjoint!(
         CUDA.synchronize()
         return output
     end
-    host_data = reshape(Array(data), nPoint, nChannel)
+    host_data = reshape(data isa Array ? data : Array(data), nPoint, nChannel)
     completed = Vector{Nothing}(undef, length(state.workers))
     run_on_workers!(completed, state.workers; phase=:adjoint_operator) do i
         shard = state.shards[i]
-        local_data = CuArray(@view host_data[:, shard.channels])
-        if shard.basis_layout === :shared
-            local_highorder_shared_adjoint!(shard, local_data)
-        else
-            local_highorder_streamed_adjoint!(shard, local_data)
+        local_data = CuMatrix{Complex{T}}(undef, nPoint, length(shard.channels))
+        try
+            copyto!(local_data, 1, host_data, (first(shard.channels)-1)*nPoint+1, length(local_data))
+            if weighted_rhs
+                # The raw measurement needs WᴴW once. A bare adjoint never weights data.
+                local_data .*= shard.weights2
+            end
+            if shard.basis_layout === :shared
+                local_highorder_shared_adjoint!(shard, local_data)
+            else
+                local_highorder_streamed_adjoint!(shard, local_data)
+            end
+            copyto!(state.host_outputs[i], shard.workspace.x_output)
+        finally
+            CUDA.unsafe_free!(local_data)
         end
-        # This blocking download also completes every use of local_data.
-        copyto!(state.host_outputs[i], shard.workspace.x_output)
-        CUDA.unsafe_free!(local_data)
         nothing
     end
-    host_sum = state.host_outputs[1]
-    for i in 2:length(state.host_outputs)
-        host_part = state.host_outputs[i]
-        @inbounds @simd for v in eachindex(host_sum)
-            host_sum[v] += host_part[v]
-        end
-    end
-    copyto!(state.primary_sum, host_sum)
-    fill!(output, zero(Complex{T}))
-    @cuda threads=256 blocks=cld(state.nVox, 256) kernel_scatter_masked_image!(
-        output, state.primary_sum, state.mask_idx, state.nVox)
-    CUDA.synchronize()
-    return output
+    return shared_image_output!(output, state)
 end
 
 
@@ -618,22 +615,17 @@ function multi_gpu_normal_prod!(
     x     :: AbstractVector{Complex{T}},
 ) where {T}
     state.released && error("Multi-GPU normal operator was released")
-    length(x) == state.nGrid || throw(DimensionMismatch("input length must be $(state.nGrid)"))
-    length(y) == state.nGrid || throw(DimensionMismatch("output length must be $(state.nGrid)"))
+    length(x) == state.nGrid || (state.mask_host !== nothing && length(x) == state.nVox) ||
+        throw(DimensionMismatch("invalid normal input length"))
+    length(y) == length(x) || throw(DimensionMismatch("normal input and output lengths differ"))
     x isa CuArray || throw(ArgumentError("Multi-GPU normal operator requires a CuArray input"))
     y isa CuArray || throw(ArgumentError("Multi-GPU normal operator requires a CuArray output"))
-
-    input_gpu = CUDA.deviceid(CUDA.device(x))
-    output_gpu = CUDA.deviceid(CUDA.device(y))
-    input_gpu == state.primary_gpu || throw(ArgumentError("input is on GPU $input_gpu, but the operator primary GPU is $(state.primary_gpu)"))
-    output_gpu == state.primary_gpu || throw(ArgumentError("output is on GPU $output_gpu, but the operator primary GPU is $(state.primary_gpu)"))
-
-    CUDA.device!(state.primary_gpu)
-
-    threads = 256
-    blocks_vox = cld(state.nVox, threads)
-    @cuda threads=threads blocks=blocks_vox kernel_gather_masked_image!(state.primary_input, x, state.mask_idx, state.nVox)
-    if length(state.workers) == 1 && first(state.shards).batched_workspace !== nothing
+    check_channel_device(state, y)
+    if length(x) == state.nGrid && length(state.workers) == 1 && first(state.shards).batched_workspace !== nothing
+        check_channel_device(state, x)
+        threads = 256
+        blocks_vox = cld(state.nVox, threads)
+        @cuda threads=threads blocks=blocks_vox kernel_gather_masked_image!(state.primary_input, x, state.mask_idx, state.nVox)
         CUDA.synchronize()
         completed = Vector{Nothing}(undef, 1)
         run_on_workers!(completed, state.workers; phase=:normal_operator) do i
@@ -649,7 +641,7 @@ function multi_gpu_normal_prod!(
         CUDA.synchronize()
         return y
     end
-    copyto!(state.host_input, state.primary_input)
+    shared_image_input!(state, x)
 
     completed = Vector{Nothing}(undef, length(state.workers))
     run_on_workers!(completed, state.workers; phase=:normal_operator) do i
@@ -660,17 +652,7 @@ function multi_gpu_normal_prod!(
         nothing
     end
 
-    host_sum = state.host_outputs[1]
-    if length(state.host_outputs) > 1
-        rank_shared_sum!(host_sum, state.host_outputs, length(host_sum))
-    end
-
-    copyto!(state.primary_sum, host_sum)
-    fill!(y, zero(Complex{T}))
-    @cuda threads=threads blocks=blocks_vox kernel_scatter_masked_image!(y, state.primary_sum, state.mask_idx, state.nVox)
-    CUDA.synchronize()
-
-    return y
+    return shared_image_output!(y, state)
 end
 
 
@@ -707,13 +689,19 @@ function MultiGPUHighOrderNormalOp(
     options              :: NamedTuple = (;),
     _weights_are_squared :: Bool = false,
 ) where {T<:AbstractFloat}
-    op.q isa CuArray || throw(ArgumentError("MultiGPUHighOrderNormalOp requires a CuArray HighOrderLowRankOp"))
+    local_channels = local_channel_storage(options)
+    if local_channels
+        local_channel_storage(op.normal_backend.options) && op.q isa Matrix ||
+            throw(ArgumentError("channel_storage=:local must be configured on the parent operator"))
+    else
+        op.q isa CuArray || throw(ArgumentError("MultiGPUHighOrderNormalOp requires a CuArray HighOrderLowRankOp"))
+    end
     isempty(gpus) && throw(ArgumentError("gpus must contain at least one GPU id"))
     length(unique(gpus)) == length(gpus) || throw(ArgumentError("gpus contains duplicate GPU ids: $gpus"))
     distribution in (:channel, :readout) || throw(ArgumentError("distribution must be :channel or :readout"))
     method in (:standard, :batched) || throw(ArgumentError("method must be :standard or :batched"))
     coil_batch_size > 0 || throw(ArgumentError("coil_batch_size must be positive"))
-    validate_highorder_normal_options(method, options)
+    validate_highorder_normal_options(method, options, distribution, coil_batch_size)
     method === :batched && !(T === Float32 && op.grid_size[end] > 1 &&
         op.basis_layout === :shared && distribution === :channel) && throw(ArgumentError(
             "batched normal requires 3D Float32 shared CUDA factors and channel distribution"))
@@ -721,7 +709,7 @@ function MultiGPUHighOrderNormalOp(
         throw(ArgumentError("readout distribution requires method=:per_readout"))
 
     primary_gpu = first(gpus)
-    source_gpu = CUDA.deviceid(CUDA.device(op.q))
+    source_gpu = local_channels ? op.normal_backend.primary_gpu : CUDA.deviceid(CUDA.device(op.q))
     source_gpu == primary_gpu || throw(ArgumentError("the first GPU ($primary_gpu) must own the source operator; op is on GPU $source_gpu"))
 
     nWorker = min(length(gpus), distribution === :readout ? op.nDyn : op.nCha)
@@ -741,18 +729,18 @@ function MultiGPUHighOrderNormalOp(
     length(weights) == nPoint || throw(DimensionMismatch("weights must have length nSam*nDyn=$nPoint; got $(length(weights))"))
 
     CUDA.device!(primary_gpu)
-    q_host = Matrix{Complex{T}}(Array(op.q))
+    q_host = local_channels ? op.q : Matrix{Complex{T}}(Array(op.q))
     # CPU-stored independent factors can be hundreds of GiB; share this bank
     # among worker caches instead of copying it on the host or onto each GPU.
     basis_host = if op.basis isa PackedSpatialBasis
-        nWorker == 1 ? op.basis : _packed_spatial_to_backend(op.basis, Array)
+        local_channels || nWorker == 1 ? op.basis : _packed_spatial_to_backend(op.basis, Array)
     elseif op.basis isa Union{Matrix{Complex{T}},RegeneratedSpatialBasis{T}}
         op.basis
     else
         Matrix{Complex{T}}(Array(op.basis))
     end
-    csm_host = Matrix{Complex{T}}(Array(op.csm))
-    mask_idx_host = Vector{Int32}(Array(op.mask_idx))
+    csm_host = local_channels ? op.csm : Matrix{Complex{T}}(Array(op.csm))
+    mask_idx_host = local_channels ? op.mask_idx : Vector{Int32}(Array(op.mask_idx))
     weights_host = vec(Array(weights))
     weights2_host = if _weights_are_squared
         maximum(abs, imag.(weights_host); init=zero(T)) <= T(64) * eps(T) * max(
@@ -776,15 +764,27 @@ function MultiGPUHighOrderNormalOp(
 
     workers = DistributedGPUWorker[]
     shards_any = Vector{Any}(undef, nWorker)
+    prepared = Vector{Any}(undef, local_channels ? nWorker : 0)
 
     try
         for gpu_id in setup_gpus
             push!(workers, DistributedGPUWorker(gpu_id))
         end
 
+        if local_channels
+            run_on_workers!(prepared, workers; phase=:channel_tables) do i
+                prepare_channel_cache(op, nfft_nodes_host, coil_batch_size, options)
+            end
+            # Collect the temporary single-transform plans once, on the coordinator.
+            GC.gc(true)
+        end
+
         run_on_workers!(shards_any, workers; phase=:normal_operator_setup) do i
             gpu_id = setup_gpus[i]
             channels = channel_ranges[i]
+            if local_channels
+                return deploy_channel_shard(op, gpu_id, channels, weights2_host, prepared[i])
+            end
             first_nodes = per_readout ? view(nfft_nodes_host, :, 1:op.nSam) : nfft_nodes_host
             plan_options = method === :batched ? (; gpu_method=:global_memory) : (;)
             nfftplan = plan_nfft(CuArray, first_nodes, nfft_dims; m=3, σ=1.25, plan_options...)
@@ -815,19 +815,23 @@ function MultiGPUHighOrderNormalOp(
             csm_local = gpu_id == primary_gpu ? view(op.csm, :, channels) : CuArray(@view csm_host[:, channels])
             weights_local = CuArray(weights2_host)
             mask_local = gpu_id == primary_gpu ? view(op.mask_idx, :) : CuArray(mask_idx_host)
+            # Allocate scratch before creating a native plan so allocation failures
+            # cannot leave an unclaimed VkFFT handle on this worker.
+            grid_length = method === :batched ? 0 : nGrid
+            point_length = method === :batched ? 0 : nPlanPoint
+            workspace = MultiGPUHighOrderNormalWorkspace{T}(
+                CUDA.zeros(Complex{T}, grid_length),
+                CUDA.zeros(Complex{T}, grid_length),
+                CUDA.zeros(Complex{T}, point_length),
+                CUDA.zeros(Complex{T}, point_length),
+                CUDA.zeros(Complex{T}, point_length),
+                CUDA.zeros(Complex{T}, op.nVox),
+                CUDA.zeros(Complex{T}, op.nVox),
+            )
             batched = method === :batched ? highorder_batched_workspace(nfftplan,
                 q_local, basis_local, csm_local, weights_local, mask_local, op.grid_size, coil_batch_size; options) : nothing
             plan_type = typeof(nfftplan)
             batched === nothing || (nfftplan = nothing)
-            workspace = MultiGPUHighOrderNormalWorkspace{T}(
-                CUDA.zeros(Complex{T}, batched === nothing ? nGrid : 0),
-                CUDA.zeros(Complex{T}, batched === nothing ? nGrid : 0),
-                CUDA.zeros(Complex{T}, batched === nothing ? nPlanPoint : 0),
-                CUDA.zeros(Complex{T}, batched === nothing ? nPlanPoint : 0),
-                CUDA.zeros(Complex{T}, batched === nothing ? nPlanPoint : 0),
-                CUDA.zeros(Complex{T}, op.nVox),
-                CUDA.zeros(Complex{T}, op.nVox),
-            )
 
             MultiGPUHighOrderNormalShard{T,plan_type,typeof(batched),typeof(basis_local)}(
                 gpu_id,
@@ -852,6 +856,8 @@ function MultiGPUHighOrderNormalOp(
                 false,
             )
         end
+        return finish_multi_gpu_normal(op, workers, shards_any, distribution, primary_gpu,
+            setup_gpus, channel_ranges, readout_ranges, verbose)
     catch
         if !isempty(workers)
             cleanup = Vector{Nothing}(undef, length(workers))
@@ -859,6 +865,8 @@ function MultiGPUHighOrderNormalOp(
                 run_on_workers!(cleanup, workers; phase=:normal_operator_setup_cleanup) do i
                     if isassigned(shards_any, i) && shards_any[i] isa MultiGPUHighOrderNormalShard
                         release_multi_gpu_normal_shard!(shards_any[i])
+                    elseif local_channels && isassigned(prepared, i)
+                        close(prepared[i].cache.execution)
                     else
                         # A failure can occur after a plan was allocated but
                         # before the shard was returned to the caller. Wait for
@@ -872,17 +880,26 @@ function MultiGPUHighOrderNormalOp(
                 @warn "Failed to clean up a partially constructed multi-GPU normal operator" exception=(cleanup_error, catch_backtrace())
             end
             shutdown_distributed_workers!(workers)
-            GC.gc(false)
+            # The table barrier can promote these arrays before deployment fails.
+            empty!(prepared)
+            empty!(shards_any)
+            GC.gc(local_channels)
         end
         rethrow()
     end
+end
 
+
+function finish_multi_gpu_normal(op::HighOrderLowRankOp{T}, workers, shards_any, distribution,
+    primary_gpu, setup_gpus, channel_ranges, readout_ranges, verbose,
+) where {T}
+    nWorker, nGrid, nPoint = length(workers), prod(op.grid_size), op.nSam * op.nDyn
     shard_type = typeof(shards_any[1])
     all(shard -> shard isa shard_type, shards_any) || error("Per-GPU NFFT plan types do not match")
     shards = Vector{shard_type}(shards_any)
 
     CUDA.device!(primary_gpu)
-    mask_idx = view(op.mask_idx, :)
+    mask_idx = view(first(shards).mask_idx, :)
     primary_input = CUDA.zeros(Complex{T}, op.nVox)
     primary_sum = CUDA.zeros(Complex{T}, op.nVox)
 
@@ -900,6 +917,7 @@ function MultiGPUHighOrderNormalOp(
         op.nVox,
         nGrid,
         mask_idx,
+        op.mask_idx isa Vector ? op.mask_idx : nothing,
         primary_input,
         primary_sum,
         host_input,
@@ -908,7 +926,7 @@ function MultiGPUHighOrderNormalOp(
     )
 
     product = (y, x) -> multi_gpu_normal_prod!(y, state, x)
-    empty_vector = similar(op.q, Complex{T}, 0)
+    empty_vector = similar(op.Mv, Complex{T}, 0)
 
     if verbose
         @info("Multi-GPU normal operator ready",
@@ -952,6 +970,7 @@ function release_multi_gpu_normal_operator!(op::MultiGPUHighOrderNormalOp{T}) wh
             CUDA.unsafe_free!(state.primary_input)
             CUDA.unsafe_free!(state.primary_sum)
 
+            state.mask_host = nothing
             state.host_input = Complex{T}[]
             state.host_outputs = Vector{Vector{Complex{T}}}()
             empty!(state.shards)
@@ -1017,7 +1036,7 @@ function highorder_normal_view(
 ) where {T<:AbstractFloat}
     state = normal_op.state
     product = (y, x) -> multi_gpu_normal_prod!(y, state, x)
-    empty_vector = similar(parent.q, Complex{T}, 0)
+    empty_vector = similar(parent.Mv, Complex{T}, 0)
     nGrid = prod(parent.grid_size)
 
     return HighOrderLowRankNormalOp(
@@ -1039,7 +1058,7 @@ end
 
 function ensure_highorder_normal_backend!(
     op       :: HighOrderLowRankOp{T},
-    weights2 :: Vector{T},
+    weights2 :: Union{Nothing,Vector{T}},
 ) where {T<:AbstractFloat}
     backend = op.normal_backend
     backend.distribution === :rank && return ensure_rank_shared_backend!(op, weights2)
@@ -1047,10 +1066,21 @@ function ensure_highorder_normal_backend!(
         (backend.distribution === :single && backend.method === :batched)) ||
         error("unsupported high-order normal backend configuration")
 
+    local_channel_storage(backend.options) && CUDA.device!(backend.primary_gpu)
     cached = backend.operator
     if cached !== nothing
         cached isa MultiGPUHighOrderNormalOp || error("invalid cached normal backend")
         cached.state.released && error("the cached multi-GPU normal backend was released; call release_highorder_normal_backend! before rebuilding")
+        weights2 === nothing && return cached
+        if backend.weights2 === nothing
+            # A bare forward/adjoint created the plans before a weighted normal.
+            state = cached.state
+            run_on_workers!(Vector{Nothing}(undef, length(state.workers)), state.workers; phase=:channel_weights) do i
+                copyto!(state.shards[i].weights2, weights2)
+                nothing
+            end
+            backend.weights2 = copy(weights2)
+        end
         isequal(backend.weights2, weights2) || throw(ArgumentError(
             "this HighOrderLowRankOp already owns a normal backend with different weights; " *
             "call release_highorder_normal_backend!(op) before rebuilding it",
@@ -1060,7 +1090,7 @@ function ensure_highorder_normal_backend!(
 
     normal_op = MultiGPUHighOrderNormalOp(
         op,
-        weights2;
+        weights2 === nothing ? ones(T, op.nSam*op.nDyn) : weights2;
         gpus=backend.distribution === :single ? [backend.primary_gpu] : backend.gpus,
         distribution=backend.distribution === :single ? :channel : backend.distribution,
         verbose=backend.verbose,
@@ -1070,7 +1100,7 @@ function ensure_highorder_normal_backend!(
         _weights_are_squared=true,
     )
     backend.operator = normal_op
-    backend.weights2 = copy(weights2)
+    backend.weights2 = isnothing(weights2) ? nothing : copy(weights2)
     return normal_op
 end
 

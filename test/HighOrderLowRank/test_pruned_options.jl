@@ -25,4 +25,19 @@
     @test_throws ArgumentError HighOrderMRI.validate_rank_pruned(Float32, (16, 16), 101, 101)
     @test_throws ArgumentError HighOrderMRI.validate_rank_pruned(Float32, (16, 16, 1), 101, 101)
     @test_throws ArgumentError HighOrderMRI.validate_rank_pruned(Float64, dims, 101, 101)
+
+    opts = (; fft=:vkfft_pruned, native_ptx=@__FILE__, vkfft_library=@__FILE__, channel_storage=:local)
+    @test_throws ArgumentError HighOrderMRI.prepare_highorder_batched_workspace(
+        nothing, 101, Int32[], dims, 4; options=opts)
+    validate = HighOrderMRI.validate_highorder_normal_options
+    @test validate(:batched, opts, :channel, 4) === nothing
+    @test_throws ArgumentError validate(:batched, opts, :single, 4)
+    @test_throws ArgumentError validate(:standard, opts, :rank, 4)
+    @test_throws ArgumentError validate(:batched, (; opts..., channel_storage=:invalid), :channel, 4)
+    @test_throws ArgumentError validate(:batched, (; opts..., fft=:cufft), :channel, 4)
+    @test_throws ArgumentError validate(:batched, (; opts..., gather=:invalid), :channel, 4)
+    cooperative = (; opts..., gather=:cooperative)
+    @test validate(:batched, cooperative, :channel, 4) === nothing
+    @test_throws ArgumentError validate(:batched, cooperative, :channel, 8)
+    @test_throws ArgumentError validate(:batched, Base.structdiff(cooperative, (; channel_storage=:local)), :channel, 4)
 end
