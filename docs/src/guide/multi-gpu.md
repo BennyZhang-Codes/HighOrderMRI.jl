@@ -306,12 +306,52 @@ NonuniformFFTs backend supports variable-length sample batches. If that optional
 environment, select it before creating the operator:
 
 ```julia
-using AbstractNFFTs, NonuniformFFTs
+using HighOrderMRI, AbstractNFFTs, NonuniformFFTs
 AbstractNFFTs.set_active_backend!(NonuniformFFTs.backend())
 ```
 
 This selection applies to subsequently created plans. It does not update an
 existing operator's plans.
+
+### Pruned FFT on rank workers
+
+With enough memory, set `normal_sample_batch_size=nSam*nDyn` to process every
+ADC of a coil in one batch. Each mode then needs one forward and one adjoint
+FFT per coil in a normal product. This setting also works with the standard
+rank path.
+
+For 3D Float32 shared factors, the optional NonuniformFFTs 0.9.6 CUDA path can
+reuse the worker's FFT grid, fuse the masked image operations with padding and
+cropping, and share one interpolation table between both directions. Build the
+[native resources](/reference/highorderlowrankop#experimental-pruned-fft-combination)
+and select the backend after loading HighOrderMRI. For an existing W-CUR
+problem with at least two visible GPUs and an image `x` on GPU 0, use
+
+```julia
+using HighOrderMRI, CUDA, AbstractNFFTs, NonuniformFFTs
+AbstractNFFTs.set_active_backend!(NonuniformFFTs.backend())
+
+resources = "/path/to/resources"
+op = HighOrderLowRankOp(grid, kspha, times; fieldmap, csm, mask,
+    arrayType=CuArray, gpus=[0, 1], method=:direct_shared, strategy=:global,
+    policy=:weighted_cur, epsilon_H=0.01, adaptive_options=(; spatial_storage=:packed24),
+    normal_distribution=:rank, normal_method=:standard,
+    normal_sample_batch_size=length(times),
+    normal_options=(fft=:vkfft_pruned,
+        native_ptx=joinpath(resources, "highorder_native.ptx"),
+        vkfft_library=joinpath(resources, "libhighorder_vkfft.so")))
+signal = try
+    op * vec(x)
+finally
+    close(op)
+end
+```
+
+The point table covers the original ADC order and a fixed grid. Changing
+the nodes between batches would invalidate it. For smaller batches, omit
+`normal_options`. Each worker needs about 80 bytes per ADC and 12 bytes per
+masked voxel for the tables, plus tile indices, temporary storage, the
+NUFFT plan and the usual rank buffers. Check each device separately.
 
 ### Minimal rank example
 

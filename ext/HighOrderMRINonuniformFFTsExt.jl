@@ -71,7 +71,8 @@ function kernel_cache_windows!(starts, windows, permutation, points, kernels, mo
     return nothing
 end
 
-function kernel_spatial_maps!(mask_to_fft, fft_to_mask, deconvolution, indices, index_map, phi, dims, fft_dims, nv)
+function kernel_spatial_maps!(mask_to_fft, fft_to_mask, deconvolution, indices, index_map, phi, dims, fft_dims, nv,
+    adjoint_scale=nothing, scale=1f0)
     v = (blockIdx().x-1)*blockDim().x + threadIdx().x
     if v <= nv
         @inbounds i = indices[v]
@@ -82,7 +83,9 @@ function kernel_spatial_maps!(mask_to_fft, fft_to_mask, deconvolution, indices, 
             j = index_map[1][a]+fft_dims[1]*((index_map[2][b]-1)+fft_dims[2]*(index_map[3][c]-1))
             mask_to_fft[v] = j
             isempty(fft_to_mask) || (fft_to_mask[j] = v)
-            deconvolution[v] = 1f0/(phi[1][a]*phi[2][b]*phi[3][c])
+            den = phi[1][a]*phi[2][b]*phi[3][c]
+            deconvolution[v] = 1f0/den
+            isnothing(adjoint_scale) || (adjoint_scale[v] = scale/den)
         end
     end
     return nothing
@@ -431,5 +434,6 @@ function H.release_highorder_batched_workspace!(workspace::BatchedHighOrderNorma
 end
 
 include("NonuniformFFTs/experimental_pruned.jl")
+include("NonuniformFFTs/rank_pruned.jl")
 
 end

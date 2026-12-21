@@ -493,6 +493,13 @@ It bounds sample workspaces, not full temporal-factor columns, spatial
 factors, coil maps, image/NFFT grids, solver vectors, complete input/output
 data, or setup allocations. Smaller batches repeat transforms and transfers.
 
+For rank sharding, setting `normal_sample_batch_size=nSam*nDyn` uses one batch.
+To use the experimental single-volume pruned FFT on each rank worker, also pass
+`normal_options=(fft=:vkfft_pruned, native_ptx=..., vkfft_library=...)` with
+`normal_method=:standard`. This requires a full batch, the NonuniformFFTs 0.9.6
+CUDA backend and 3D Float32 shared factors. The workers share one interpolation
+table per device between forward and adjoint. See `deps/pruned_fft/README.md`.
+
 With the default NFFT.jl 0.14.3 GPU plans, use a full batch or a divisor of
 `nSam*nDyn`: the current node-update path does not update all output-shape
 metadata for a shorter final batch. The optional NonuniformFFTs backend
@@ -559,7 +566,7 @@ They use blocked FP64 Grams and the actual spatial Gram. Existing unweighted
 `global_basis_tol` calls retain their original implementation. Direct Shared methods
 reject post-validation compression and sampled rSVD options.
 
-`normal_method=:standard` preserves existing execution. Opt into `:batched`
+`normal_method=:standard` with empty options preserves existing execution. Opt into `:batched`
 for shared 3D Float32 CUDA factors with the optional NonuniformFFTs backend;
 `normal_coil_batch_size` may be 2, 4 or 8 (default 8). It uses Julia CUDA
 kernels and batched cuFFT, without native CUDA binaries or VkFFT. Both
@@ -569,7 +576,7 @@ not factors, FFT sizes or NUFFT support. Batch size trades memory for speed.
 `normal_options=(fft=:vkfft_pruned, native_ptx=..., vkfft_library=...,
 coefficient_cache_bytes=...)` explicitly selects native/pruned execution;
 resource files must already exist. The coefficient budget is per worker and
-zero disables caching. See `deps/pruned_fft/README.md` for local build
+zero disables the optional batched cache. See `deps/pruned_fft/README.md` for local build
 and validation requirements.
 The parent owns this lazy backend even in `:single` mode; `close(op)` releases
 it. Bare adjoints still apply Aᴴ, with any weighting supplied by the caller.
@@ -677,7 +684,7 @@ function HighOrderLowRankOp(
     normal_sample_batch_size > 0 || throw(ArgumentError("normal_sample_batch_size must be positive"))
     normal_method in (:standard, :batched) || throw(ArgumentError("normal_method must be :standard or :batched"))
     normal_coil_batch_size > 0 || throw(ArgumentError("normal_coil_batch_size must be positive"))
-    validate_highorder_normal_options(normal_method, normal_options)
+    validate_highorder_normal_options(normal_method, normal_options, normal_distribution)
     normal_distribution === :readout && basis_layout !== :per_readout &&
         throw(ArgumentError("normal_distribution=:readout requires method=:per_readout"))
     per_readout_storage in (:gpu, :cpu, :regenerate) || throw(ArgumentError("per_readout_storage must be :gpu, :cpu, or :regenerate"))
@@ -755,6 +762,7 @@ function HighOrderLowRankOp(
     !use_joint_basis && (rsvd_distribution === :voxel || (rsvd_distribution === :auto && is_gpu && length(gpus) > 1 && rsvd_finalize === :gram && rsvd_backend === :kernel))
 
     if normal_distribution === :rank
+        isempty(normal_options) || validate_rank_pruned(T, (nX, nY, nZ), nSam*nDyn, normal_sample_batch_size)
         basis_layout === :shared && (use_distributed_rsvd || use_joint_adaptive_basis) || throw(ArgumentError(
             "normal_distribution=:rank requires shared, voxel-distributed rSVD or Direct Shared Global"))
     end
@@ -1170,7 +1178,7 @@ function HighOrderLowRankOp(
         if normal_distribution === :rank
             fold_rank_shared_phases!(q, kspha, nfft_traj, MatrixSize, nVox, nfft_center_correction)
             return rank_shared_operator(q, basis, csm, mask_idx, nfft_traj, Tuple(MatrixSize), L_rank;
-                gpus, sample_batch_size=normal_sample_batch_size, verbose)
+                gpus, sample_batch_size=normal_sample_batch_size, options=normal_options, verbose)
         end
         nfft_nodes = reshape(nfft_traj, length(nfft_term_range), nSam * nDyn) # dyn1 [all samples]、dyn2 [all samples] ……
         readout_cache = nothing
