@@ -177,16 +177,22 @@ function rank_shared_operator(
         validate_highorder_normal_options(:standard, options, :rank)
         validate_rank_pruned(T, grid_size, nSam*nDyn, sample_batch_size)
     end
+    backend = HighOrderNormalBackend(:rank, copy(gpus), verbose, nothing, nothing, sample_batch_size, primary_gpu)
+    backend.options = options
+    return host_shared_operator(q, basis, csm, mask_idx, nodes, grid_size, L, backend)
+end
+
+
+function host_shared_operator(q::Matrix{Complex{T}}, basis, csm, mask_idx, nodes, grid_size, L, backend) where {T}
+    nSam, nDyn = size(nodes, 2), size(nodes, 3)
     nVox, nCha = size(csm)
     size(q, 1) == nSam*nDyn || throw(DimensionMismatch("temporal rows and nodes differ"))
     size(basis) == (nVox, size(q, 2)) || throw(DimensionMismatch("shared factor dimensions differ"))
     length(mask_idx) == nVox || throw(DimensionMismatch("mask and factor rows differ"))
     size(q, 2) > 0 || throw(ArgumentError("the shared basis is empty"))
-    CUDA.device!(primary_gpu)
+    CUDA.device!(backend.primary_gpu)
     empty_vector = CuVector{Complex{T}}(undef, 0)
     workspace = HighOrderLowRankWorkspace((CuVector{Complex{T}}(undef, 0) for _ in 1:7)...)
-    backend = HighOrderNormalBackend(:rank, copy(gpus), verbose, nothing, nothing, sample_batch_size, primary_gpu)
-    backend.options = options
     P = AbstractNFFTPlan{T}
     return HighOrderLowRankOp{T,Nothing,typeof(ctprod!),P,typeof(q),typeof(basis),typeof(csm),typeof(workspace),typeof(empty_vector)}(
         nSam, nVox, nCha, nDyn, L, :shared, :gpu, 1, nothing, q, basis, csm,
@@ -344,7 +350,10 @@ function highorder_normal_view(parent::HighOrderLowRankOp{T}, normal::RankShared
 end
 
 
-function rank_shared_input!(state::RankSharedState{T}, x) where {T}
+# Retain the rank-worker entry point used by standalone executors.
+rank_shared_input!(state::RankSharedState, x) = shared_image_input!(state, x)
+
+function shared_image_input!(state, x)
     state.released && error("rank-shared backend was released")
     length(x) in (state.nVox, state.nGrid) || throw(DimensionMismatch("invalid image length"))
     CUDA.device!(state.primary_gpu)
@@ -480,13 +489,18 @@ function rank_shared_collect_image!(output, state::RankSharedState{T}) where {T}
         copyto!(state.host_outputs[i], state.shards[i].workspace.x_output)
         nothing
     end
-    total = state.host_outputs[1]
-    rank_shared_sum!(total, state.host_outputs, length(total))
+    return shared_image_output!(output, state)
+end
+
+
+function shared_image_output!(output, state)
+    total = first(state.host_outputs)
+    length(state.host_outputs) > 1 && rank_shared_sum!(total, state.host_outputs, length(total))
     CUDA.device!(state.primary_gpu)
     if length(output) == state.nVox
         copyto!(output, total)
     elseif length(output) == state.nGrid
-        fill!(output, zero(Complex{T}))
+        fill!(output, zero(eltype(output)))
         if output isa CuArray
             copyto!(state.primary_sum, total)
             @cuda threads=256 blocks=cld(state.nVox, 256) kernel_scatter_masked_image!(
@@ -505,7 +519,7 @@ end
 
 
 function rank_shared_normal!(output, state::RankSharedState{T}, x) where {T}
-    rank_shared_input!(state, x)
+    shared_image_input!(state, x)
     run_on_workers!(state.completed, state.workers; phase=:rank_shared_normal_input) do i
         w = state.shards[i].workspace
         copyto!(w.x_input, state.host_input)
@@ -600,7 +614,7 @@ end
 
 function rank_shared_forward!(output, state::RankSharedState{T}, x) where {T}
     length(output) == state.nPoint*state.nCha || throw(DimensionMismatch("invalid forward output length"))
-    rank_shared_input!(state, x)
+    shared_image_input!(state, x)
     run_on_workers!(state.completed, state.workers; phase=:rank_shared_forward_input) do i
         copyto!(state.shards[i].workspace.x_input, state.host_input)
         nothing

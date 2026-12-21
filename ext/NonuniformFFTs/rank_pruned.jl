@@ -66,6 +66,16 @@ function kernel_rank_points!(records, codes, offsets, fold, kernels, mode, point
     return nothing
 end
 
+# Shared by rank workers and the optional four-coil cooperative gather.
+function validate_pruned_point_table(p, dims, nt)
+    minimum(dims) >= 13 && maximum(dims) < 32767 && prod(dims) < typemax(Int32) ||
+        throw(ArgumentError("unsupported pruned interpolation grid $dims"))
+    0 < 20nt < typemax(Int32) || throw(ArgumentError("pruned point table exceeds Int32 indexing"))
+    all(k -> NonuniformFFTs.Kernels.half_support(k) == 3, p.kernels) ||
+        throw(ArgumentError("pruned point tables require NUFFT half-support 3"))
+    return nothing
+end
+
 function rank_point_table(p, dims, nt)
     bins = Int32.(cld.(dims, 8))
     counts = CUDA.zeros(Int32, prod(bins))
@@ -91,7 +101,7 @@ function rank_point_table(p, dims, nt)
         perm = Bool(NonuniformFFTs.get_sort_points(p.blocks)) ? NonuniformFFTs.get_pointperm(p.blocks) : nothing
         @cuda threads=256 blocks=cld(nt,256) kernel_rank_points!(records, codes, offsets,
             p.point_transform_fold, p.kernels, p.kernel_evalmode, p.points, dims, perm)
-        return records, CuArray(tiles)
+        return (; records, tiles=CuArray(tiles))
     catch
         isnothing(records) || CUDA.unsafe_free!(records)
         rethrow()
@@ -107,11 +117,7 @@ function H.rank_pruned_workspace(plan::NonuniformFFTs.NFFTPlan{Float32,3}, mask_
     grid = only(p.data.us)
     dims = size(grid)
     nt, nv = length(first(p.points)), length(mask_idx)
-    all(k -> NonuniformFFTs.Kernels.half_support(k) == 3, p.kernels) ||
-        throw(ArgumentError("pruned rank execution requires NUFFT half-support 3"))
-    minimum(dims) >= 13 && maximum(dims) < 32767 && prod(dims) < typemax(Int32) ||
-        throw(ArgumentError("unsupported rank interpolation grid $dims"))
-    0 < 20nt < typemax(Int32) || throw(ArgumentError("rank point table exceeds Int32 indexing"))
+    validate_pruned_point_table(p, dims, nt)
     # A previous workspace may have returned buffers to the pool, not the driver.
     reusable = coalesce(CUDA.cached_memory() - CUDA.used_memory(), 0)
     80nt + 12nv <= CUDA.free_memory() + reusable ||
@@ -124,7 +130,7 @@ function H.rank_pruned_workspace(plan::NonuniformFFTs.NFFTPlan{Float32,3}, mask_
         native_module = CD.CuModule(read(options.native_ptx, String))
         gather = CD.CuFunction(native_module, "rank_gather4")
         spread = CD.CuFunction(native_module, "rank_output216")
-        records, tiles = rank_point_table(p, dims, nt)
+        (; records, tiles) = rank_point_table(p, dims, nt)
         index = CuVector{Int32}(undef, nv)
         bf = CuVector{Float32}(undef, nv)
         ba = similar(bf)

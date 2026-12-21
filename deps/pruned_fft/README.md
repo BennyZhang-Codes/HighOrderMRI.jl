@@ -42,6 +42,14 @@ cache bytes. No interpolation coefficients are quantized. The noncached native
 scatter remains available. Parent `close(op)` synchronizes each worker and
 closes the foreign FFT plan and native module before stopping its workers.
 
+With `normal_distribution=:channel` on multiple GPUs, set
+`channel_storage=:local` inside `normal_options` to keep host masters. Each
+worker receives the full factors and only its own coil maps. To use a
+four-thread gather, rebuild the PTX, set `normal_coil_batch_size=4` and also
+add `gather=:cooperative` inside `normal_options`. The scatter and coefficient
+cache are unchanged. The extra point table has the same layout and index
+limits as the rank kernels below. Omit both options for the original path.
+
 ## Rank sharding
 
 Rebuild the PTX with the same command above. Select the NonuniformFFTs backend
@@ -82,6 +90,8 @@ weighted normals and adjoints, coil tails, multiple GPUs, cross-context close,
 and recovery from failed native setup. `test/HighOrderLowRank/test_rank_pruned.jl`
 compares dense and Packed24 factors against the standard rank path, including
 repeated points, partial tiles, weighted RHS and cross-rank terms.
+`test/HighOrderLowRank/test_channel_pruned.jl` checks both gathers against
+full-grid products, host and device inputs, coil tails and worker cleanup.
 Run the test suite in an environment
 with NonuniformFFTs 0.9.6 installed, setting `HIGHORDERMRI_TEST_PRUNED_NORMAL=true`,
 `HIGHORDERMRI_NATIVE_PTX` and `HIGHORDERMRI_VKFFT_LIBRARY` to the built resources,
