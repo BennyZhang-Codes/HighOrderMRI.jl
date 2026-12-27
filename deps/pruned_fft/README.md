@@ -76,6 +76,29 @@ The original rank reduction combines the signal before weighting and applying
 the adjoint. Omit `normal_options` to retain standard rank execution with
 arbitrary supported sample batches.
 
+To stream coil maps in windows of up to four, add `schedule=:balanced`,
+`:coil_rank` or `:coil_rank_compact` inside the rank `normal_options` above.
+These schedules apply time factors during interpolation, request a VkFFT
+thread target of 512 and prefetch coil maps as slots become available.
+Omit `schedule` to keep the original partition, kernels and thread target
+of 256. See the
+[multi-GPU guide](../../docs/src/guide/multi-gpu.md#pruned-fft-on-rank-workers)
+for factor replication and pinned memory costs.
+
+Scheduled workers use two independent memory optimizations.
+
+- If each oversampled axis has at most 1024 points, `rank_gather4_q_packed`
+  and `rank_output216_q_packed` read the three interpolation origin indices
+  from the point record (10 bits each). This frees the 8-byte-per-ADC scratch
+  buffer after reordering the time factors. Larger grids or PTX missing either
+  packed kernel use `rank_gather4_q` and `rank_output216_q` with separate
+  origins. Rebuild the PTX if it lacks the required pair.
+- For ascending mask indices and the standard centered index map, a bitmap
+  lets the forward padding kernel write the source grid without clearing the
+  entire FFT buffer. It costs one 64-bit word per 32 source voxels plus a
+  guard word. Other layouts or insufficient memory in the allocation check
+  retain the full clear and indexed writes.
+
 ## Validation
 
 Missing files, unsupported configurations and plan failures throw errors. The

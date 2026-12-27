@@ -172,7 +172,7 @@ For rank execution it also selects the direct forward and adjoint paths.
 |:--|:--|
 | `:single` | CPU with `arrayType=Array`, or the primary GPU with `CuArray`. |
 | `:channel` | Coil groups. In the shared layout, every worker retains the full temporal and spatial factors; coil-map storage is partitioned. |
-| `:rank` | Shared factor columns and coil-map storage are partitioned. Complete factor and coil-map masters remain in host RAM. |
+| `:rank` | Distribute shared factor columns. Keep the complete factors and coil maps in host RAM. |
 | `:readout` | Independent readout groups, requiring `method=:per_readout`; every worker retains all coil maps. |
 
 The distributed reconstruction modes require CUDA and at least two unique
@@ -304,10 +304,21 @@ See [local coil storage](/guide/multi-gpu#local-coil-storage).
 With `normal_distribution=:rank` and `normal_method=:standard`, pass the same
 three resource settings (`fft`, `native_ptx`, `vkfft_library`) and omit
 `coefficient_cache_bytes`. Rebuild older PTX files to include both rank kernels.
-This path runs one coil at a time. It requires a full ADC batch, a 3D Float32
+The default rank partition runs one coil at a time. Pruning requires a full ADC batch, a 3D Float32
 NonuniformFFTs 0.9.6 CUDA plan with half-support 3 and at least 13 oversampled
-points per axis. The first forward, adjoint or normal operation initializes
-the worker resources. [Example and memory costs](/guide/multi-gpu#pruned-fft-on-rank-workers)
+points per axis. With the default partition, the first forward, adjoint or
+normal operation initializes the workers.
+
+The optional `normal_options.schedule` selects `:balanced` for disjoint rank
+blocks, `:coil_rank` to limit the workers per coil, or `:coil_rank_compact`
+to limit replication. All three require PTX with fused time-factor kernels
+and stream up to four coils at a time. Omitting `schedule` keeps the original
+partition and kernels.
+
+With a schedule, fixed-rank Weighted CUR and Packed24 storage, worker setup
+can overlap basis construction. Include the constructor when timing setup
+and call `close(op)` even if no products are requested.
+See [setup conditions and memory costs](/guide/multi-gpu#pruned-fft-on-rank-workers).
 
 ### Why rank execution must combine forward contributions
 
@@ -321,9 +332,9 @@ $$
 
 The implementation combines forward samples across rank workers before applying
 the weights and adjoint. Summing only $A_g^H W^H W A_g$ would omit the cross-rank
-terms. The reductions and transfers use host staging buffers; GPU memory is
-not a single shared pool. Each rank worker evaluates all coils. If a coil map is absent from its local
-storage, the worker uploads that map from the host master.
+terms. The host combines the partial signals from the workers assigned to
+that coil. In the default partition every worker participates. Explicit
+schedules stream the required coil maps from the host master.
 
 ### Sample batching and data placement
 
@@ -344,9 +355,9 @@ Rank distribution and [local coil storage](/guide/multi-gpu#local-coil-storage)
 keep `op.q`, `op.basis` and `op.csm` on the host and solver vectors on the
 primary GPU. In both modes `op * x` returns a host vector. Use `mul!` for a
 preallocated GPU output. Supply raw weights and data on the primary GPU for
-CUDA reconstruction. With local coil storage, CGNR and `NoNormalization()`,
-[`recon_HOOp`](/reference/recon-hoop) also accepts a CPU data matrix and raw
-weight vector. It returns a CPU image.
+CUDA reconstruction. With local coil storage or an explicit pruned rank
+schedule, [`recon_HOOp`](/reference/recon-hoop) also accepts a CPU data matrix
+and raw weight vector for CGNR with `NoNormalization()`. It returns a CPU image.
 
 ## Release owned resources
 

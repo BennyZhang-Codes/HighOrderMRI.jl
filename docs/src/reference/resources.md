@@ -31,10 +31,13 @@ resident explicit operators.
 ## Backend ownership and reuse
 
 Rank mode and [local coil storage](/guide/multi-gpu#local-coil-storage)
-initialize on the first forward, adjoint or normal request. Other channel
-and readout modes and batched single-GPU execution initialize on the first normal request.
-The parent operator owns these resources; closing a derived low-rank normal
-view alone does not stop the parent's workers.
+usually initialize on the first forward, adjoint or normal request.
+Fixed-rank Weighted CUR with Packed24 and a
+[pruned rank schedule](/guide/multi-gpu#pruned-fft-on-rank-workers) can
+start workers during construction. Other channel and readout modes and
+batched single-GPU execution initialize on the first normal request.
+Close the parent even if it was never applied. Closing a derived low-rank
+normal view alone does not stop the parent's workers.
 
 Backend release retains the parent's factor arrays. In rank mode and with local coil storage the complete
 factor masters remain in host RAM while referenced. A later use of the parent

@@ -19,7 +19,7 @@ iterative reconstruction. The default reconstruction strategy is `:single`.
 | Weighted CUR setup | `policy=:weighted_cur` with `arrayType=CuArray` and `gpus` | Temporal and spatial projection tiles across the listed devices. |
 | Low-rank reconstruction | `normal_distribution=:single` | CPU execution with `arrayType=Array`, or primary-GPU execution with `CuArray`. |
 | Low-rank reconstruction | `normal_distribution=:channel` | Receive coils; shared temporal and spatial factors are retained in full on each worker. |
-| Low-rank reconstruction | `normal_distribution=:rank` | Shared temporal and spatial factor columns; coil-map columns are also distributed, and samples are processed in batches. |
+| Low-rank reconstruction | `normal_distribution=:rank` | Distribute shared factor columns. Workers keep subsets of the coil maps or stream them from the host with an optional [coil and rank schedule](#pruned-fft-on-rank-workers). |
 | Low-rank reconstruction | `normal_distribution=:readout` | Independent readouts; requires `method=:per_readout`. |
 
 For the same completed low-rank factors, changing to a compatible execution
@@ -276,18 +276,20 @@ fitting the spatial coefficients. See the
 [Weighted CUR example](/guide/weighted-cur#use-the-policy).
 
 The parent operator retains complete `q`, `basis`, and CSM arrays in host RAM.
-Persistent workers and NFFT plans are created on the first forward, adjoint, or
-normal request. Each worker receives all sample rows of its temporal rank
+Workers usually start on the first forward, adjoint or normal request.
+Fixed-rank Weighted CUR can start them during construction with a
+[pruned rank schedule](#pruned-fft-on-rank-workers) and Packed24 storage.
+By default each worker receives all sample rows of its temporal
 columns, the matching spatial columns, and a subset of coil-map columns. The
 number of active workers is at most `min(length(gpus), shared_rank, nCha)`.
-When at least two workers are active, the public constructor's primary worker
+By default, with at least two workers, the public constructor's primary worker
 receives one rank column to leave room for solver storage; remaining columns
 are divided among the other workers. A rank or coil count of one limits
 execution to one worker even if more GPUs are listed.
 Coil-map assignment also accounts for the estimated factor and primary-device
 storage.
 
-Coil-map ownership is storage placement: all rank workers evaluate every coil.
+In the default partition all rank workers evaluate every coil.
 For a coil whose map is owned by another worker, the map is uploaded from the
 host master into a reusable single-coil buffer. Each worker still needs full
 image-grid/NFFT workspaces and its factor columns, so rank distribution does not
@@ -306,9 +308,9 @@ A^H W^H W A x
   \left(\sum_h A_{c,h}x\right).
 $$
 
-For each sample batch and coil, workers download their partial forward signals.
-The host sums these signals and broadcasts the complete signal back to every
-rank worker. Each worker applies `abs2.(weights)` and its local adjoint. After
+For each sample batch and coil, participating workers download their partial
+forward signals. The host sums them and broadcasts the complete signal back
+to those workers. Each worker applies `abs2.(weights)` and its local adjoint. After
 all batches and coils, partial images are summed on the host and copied to the
 primary GPU. This order retains every cross-rank term. Summing independent
 per-rank normal products would omit those terms and compute a different
@@ -354,6 +356,35 @@ existing operator's plans.
 
 ### Pruned FFT on rank workers
 
+The full-batch pruned rank path accepts an optional `normal_options.schedule`.
+Omitting it keeps the original partition. With multiple workers, the default
+reserves space for CG by assigning one column to the primary GPU.
+
+| Schedule | Work assignment |
+|---|---|
+| `:balanced` | Divide the factor columns approximately evenly. All devices process each coil. |
+| `:coil_rank` | Alternate coils across pairs of workers. Workers keep extra columns to reduce the number of devices contributing to each coil. |
+| `:coil_rank_compact` | Rotate boundary columns across coils to balance work with fewer copies. All workers participate in each coil. |
+
+For each coil, every mode contributes exactly once. The workers sum partial
+signals in acquisition order before applying data weights and the adjoint.
+This preserves cross-mode terms. Floating-point reduction order can change.
+The schedule leaves the factors and their rank unchanged.
+
+With five workers, 32 coils and rank 31, `:coil_rank` assigns columns 1–6
+to the primary worker. One worker in each of two pairs handles the rest
+of each coil. The two pairs store columns 7–19 and 19–31 respectively.
+They alternate which pair evaluates column 19. This uses 58 resident
+columns across the devices and three devices per coil. With
+`:coil_rank_compact`, the same work uses 34 resident columns and all five
+devices per coil. Both schedules give the primary worker 192 coil–mode
+pairs and each other worker 200.
+
+To enable joint execution, uncomment `schedule=:coil_rank` in the example
+below. Rebuild the PTX if it lacks the fused rank kernels.
+Use `:coil_rank_compact` when memory limits the number of resident columns.
+With only one or two workers the schedules can reduce to a rank split.
+
 With enough memory, set `normal_sample_batch_size=nSam*nDyn` to process every
 ADC of a coil in one batch. Each mode then needs one forward and one adjoint
 FFT per coil in a normal product. This setting also works with the standard
@@ -375,8 +406,9 @@ op = HighOrderLowRankOp(grid, kspha, times; fieldmap, csm, mask,
     arrayType=CuArray, gpus=[0, 1], method=:direct_shared, strategy=:global,
     policy=:weighted_cur, epsilon_H=0.01, adaptive_options=(; spatial_storage=:packed24),
     normal_distribution=:rank, normal_method=:standard,
-    normal_sample_batch_size=length(times),
+    normal_sample_batch_size=size(kspha, 2)*size(kspha, 3),
     normal_options=(fft=:vkfft_pruned,
+        # schedule=:coil_rank,
         native_ptx=joinpath(resources, "highorder_native.ptx"),
         vkfft_library=joinpath(resources, "libhighorder_vkfft.so")))
 signal = try
@@ -391,6 +423,45 @@ the nodes between batches would invalidate it. For smaller batches, omit
 `normal_options`. Each worker needs about 80 bytes per ADC and 12 bytes per
 masked voxel for the tables, plus tile indices, temporary storage, the
 NUFFT plan and the usual rank buffers. Check each device separately.
+
+With a schedule and `adaptive_options.spatial_storage=:packed24`, Weighted CUR
+can transfer several projection tiles at once. Each GPU holds its share of
+the spatial features and alternates two buffers to overlap projection with
+transfers to pinned host memory. If the buffers exceed the host or device
+budget, or pinned memory runs out, transfers proceed tile by tile. Check
+`joint_basis_report[].deployment.spatial.assembly` for `:host_segments` or
+`:host_tiled`. Both paths preserve the 32-voxel scale groups.
+
+For the same configuration with `adaptive_options.fixed_rank`, the constructor
+can prepare FFT plans and interpolation tables while building the factors.
+It starts the workers after the basis passes its audit. Setup waits until
+first use if you set `adaptive_options.max_memory_bytes` or any participating
+GPU has less than twice the estimated plan workspace free. Close the parent
+even if you never apply it.
+
+Each explicit schedule prepares a transfer window of up to four coils in
+parallel with worker setup. As each slot becomes available, the worker
+prefetches the next coil map into that slot. The forward pass restores
+acquisition order before summing contributions from all ranks of a coil.
+Each worker caches the normal weights once and applies them in the ADC
+reordering step before backprojection. A bare adjoint remains unweighted.
+
+For CGNR with `NoNormalization()`, [`recon_HOOp`](/reference/recon-hoop)
+accepts a host data matrix and raw sample weights. The same transfer window
+streams the measurements for the weighted right-hand side. This avoids a
+second full data matrix on the host. The wrapper computes `abs2` on the
+host for either input location so the same raw weights bind identically.
+Release the backend before changing weights. The primary GPU reuses its
+masked image buffer for input and output. With a zero start and scalar L2
+regularization, [CGNR](/reference/recon-hoop#solver-and-storage-choices)
+can also keep its solver vectors inside the mask.
+
+For window width $b$, $N_v$ masked voxels, $N_t$ samples per coil and
+$s_g$ active slots on worker $g$, the pinned host buffers occupy
+$8[b N_v + (b + \sum_g s_g)N_t]$ bytes. Each worker also stores $s_g$
+coil and sample vector pairs. Check space for the primary solver and
+replicated columns before selecting a schedule. The builder memory budget
+does not limit these allocations. Close the parent operator to free them.
 
 ### Minimal rank example
 

@@ -19,6 +19,15 @@
     @test_throws ArgumentError HighOrderMRI.validate_highorder_normal_options(:standard, (; fft=:vkfft_pruned), :rank)
     @test_throws ArgumentError HighOrderMRI.validate_highorder_normal_options(:standard,
         merge(rank, (; coefficient_cache_bytes=1)), :rank)
+    for schedule in (:balanced, :coil_rank, :coil_rank_compact)
+        opt = (; rank..., schedule)
+        @test HighOrderMRI.validate_highorder_normal_options(:standard, opt, :rank) === nothing
+        @test_throws ArgumentError HighOrderMRI.validate_highorder_normal_options(:batched, opt, :channel)
+    end
+    @test_throws ArgumentError HighOrderMRI.validate_highorder_normal_options(:standard,
+        (; rank..., schedule=:unknown), :rank)
+    @test_throws ArgumentError HighOrderMRI.validate_highorder_normal_options(:standard,
+        (; schedule=:balanced), :rank)
     dims = (16, 16, 12)
     @test HighOrderMRI.validate_rank_pruned(Float32, dims, 101, 101) === nothing
     @test_throws ArgumentError HighOrderMRI.validate_rank_pruned(Float32, dims, 101, 100)

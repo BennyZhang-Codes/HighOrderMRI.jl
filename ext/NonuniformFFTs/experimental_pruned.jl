@@ -11,7 +11,7 @@ mutable struct PrunedFFTPlan
     shape::NTuple{4,Int}
 end
 
-function PrunedFFTPlan(buffer, path, left, right)
+function PrunedFFTPlan(buffer, path, left, right; aim_threads=256)
     library = Libdl.dlopen(path, Libdl.RTLD_NOW | Libdl.RTLD_LOCAL)
     handle = C_NULL
     destroy = C_NULL
@@ -24,7 +24,7 @@ function PrunedFFTPlan(buffer, path, left, right)
         handle = ccall(create, Ptr{Cvoid},
             (UInt64,UInt64,UInt64,UInt64,CUDA.CuPtr{ComplexF32},CUDA.cuFFT.cudaStream_t,
              Cint,Cint,Cint,Ptr{UInt64},Ptr{UInt64},Ref{Cint}),
-            nx,ny,nz,batch,buffer,CUDA.stream(),256,0,1,UInt64[left...],UInt64[right...],result)
+            nx,ny,nz,batch,buffer,CUDA.stream(),aim_threads,0,1,UInt64[left...],UInt64[right...],result)
         result[] == 0 && handle != C_NULL || error("Experimental VkFFT plan failed: $(result[])")
         plan = PrunedFFTPlan(library,handle,execute,destroy,CUDA.context(),size(buffer))
         finalizer(close,plan)

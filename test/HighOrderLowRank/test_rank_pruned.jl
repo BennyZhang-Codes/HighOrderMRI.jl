@@ -4,13 +4,35 @@
         gpus = parse.(Int, split(get(ENV, "HIGHORDERMRI_TEST_GPUS", "0,1,2"), ','))
         options = (; fft=:vkfft_pruned, native_ptx=ENV["HIGHORDERMRI_NATIVE_PTX"],
             vkfft_library=ENV["HIGHORDERMRI_VKFFT_LIBRARY"])
+        ext = Base.get_extension(HighOrderMRI, :HighOrderMRINonuniformFFTsExt)
+        ptx = read(options.native_ptx, String)
+        packed = occursin("rank_gather4_q_packed", ptx) && occursin("rank_output216_q_packed", ptx)
         previous = AbstractNFFTs.active_backend()
         try
             AbstractNFFTs.set_active_backend!(NonuniformFFTs.backend())
             CUDA.device!(first(gpus))
             rng = Random.Xoshiro(4318)
             dims = (17, 16, 15)
-            ns, nd, nc = 151, 3, 5
+            ns, nd, nc = 151, 3, 9
+            @testset "source bitmap and fallback" begin
+                sizes = (24, 20, 18)
+                maps = map((n,k) -> mod.((0:n-1) .- (n÷2), k) .+ 1, dims, sizes)
+                pixels = Int32[1, 32, 33, 35, prod(dims)]
+                words = ext.rank_bitmap(CuArray(pixels), maps, sizes)
+                try
+                    host = Array(words)
+                    @test host[1] == 0x80000001
+                    @test host[2] == ((UInt64(2) << 32) | UInt64(5))
+                    @test host[end-1] == ((UInt64(4) << 32) | (UInt64(1) << ((prod(dims)-1) % 32)))
+                finally
+                    CUDA.unsafe_free!(words)
+                end
+                @test isnothing(ext.rank_bitmap(CuArray(reverse(pixels)), maps, sizes))
+                @test isnothing(ext.rank_bitmap(CuArray(Int32[1, 1]), maps, sizes))
+                @test isnothing(ext.rank_bitmap(CuArray(Int32[-2, -1]), maps, sizes))
+                maps[2][1] += 1
+                @test isnothing(ext.rank_bitmap(CuArray(pixels), maps, sizes))
+            end
             grid = Grid(dims..., 0.001f0, 0.001f0, 0.001f0)
             k = 0.01f0 .* randn(rng, Float32, 9, ns, nd)
             k[2:4, :, :] .= 1000f0 .* (rand(rng, Float32, 3, ns, nd) .- 0.5f0)
@@ -80,6 +102,7 @@
                     state = op.normal_backend.operator.state
                     executions = [s.execution for s in state.shards]
                     @test length(executions) == min(length(gpus), nc)
+                    @test all(e -> !e.packed_origins && isnothing(e.bitmap), executions)
                     @test size(first(executions).records) == (20, ns*nd)
                     tiles = Array(first(executions).tiles)
                     @test maximum(t -> t[2]-t[1], tiles) == 256
@@ -92,6 +115,9 @@
                         pointer(shard.execution.buffer) == pointer(only(shard.nfftplan.p.data.us))
                     end
                     @test all(aliases)
+                    native = first(executions).native_module
+                    @test last(ext.rank_kernels(native, true, (1024, 24, 16))) == packed
+                    @test !last(ext.rank_kernels(native, true, (24, 16, 1025)))
                     tasks = [worker.task for worker in state.workers]
                     close(normal)
                     @test !state.released
@@ -106,6 +132,96 @@
                     @test_throws ErrorException normal*x
                     CUDA.device!(first(gpus))
                     @test normalOperator(op, abs2.(w))*x ≈ oracle rtol=1e-5
+                    close(op)
+                    # Keep Q/S fixed. Coil 9 reuses the first slot a second time
+                    # and leaves the final window with only one active coil.
+                    @testset "$schedule" for schedule in (:balanced, :coil_rank, :coil_rank_compact)
+                        op.normal_backend.options = (; options..., schedule)
+                        if schedule === :coil_rank && storage === :packed24
+                            # Reject failed setup before retrying on the same parent.
+                            op.normal_backend.options = (; options..., schedule, native_ptx=@__FILE__)
+                            @test_throws HighOrderMRI.DistributedGPUWorkerError normalOperator(op, abs2.(w))
+                            @test op.normal_backend.operator === nothing
+                            op.normal_backend.options = (; options..., schedule)
+                        end
+                        # The first upload uses every slot on a separate stream.
+                        @test Array(op'*CuArray(data)) ≈ backward rtol=1e-5
+                        @test Array(op*x) ≈ expected rtol=1e-5
+                        @test_throws ArgumentError HighOrderMRI.rank_shared_adjoint!(rhs, op, data; weighted_rhs=true)
+                        @test Array(op.normal_backend.operator*x) ≈ Array(ref'*CuArray(expected)) rtol=1e-5
+                        N = normalOperator(op, abs2.(w))
+                        owned = op.normal_backend.operator.state
+                        @test all(s -> !isnothing(s.execution.bitmap), owned.shards)
+                        @test all(s -> s.execution.packed_origins == packed, owned.shards)
+                        @test all(s -> isempty(s.workspace.k_weighted) == packed, owned.shards)
+                        @test all(s -> isnothing(s.execution.origins) == packed, owned.shards)
+                        @test owned.primary_input === owned.primary_sum
+                        @test all(s -> isempty(s.mask_idx) && isempty(s.sqrt_weights), owned.shards)
+                        @test_throws ArgumentError normalOperator(op, ones(Float32, ns*nd))
+                        @test_throws ArgumentError HighOrderMRI.rank_shared_adjoint!(rhs, op, data; sqrt_weights=w, weighted_rhs=true)
+                        HighOrderMRI.rank_shared_adjoint!(rhs, op, data; weighted_rhs=true)
+                        @test Array(rhs) ≈ Array(ref'*CuArray(weights .* data)) rtol=1e-5
+                        @test all(s -> isempty(s.sqrt_weights), owned.shards)
+                        @test Array(op'*CuArray(data)) ≈ backward rtol=1e-5
+                        @test N*x ≈ oracle rtol=1e-5
+                        @test real(dot(x, N*x)) ≈ sum(weights .* abs2.(expected)) rtol=1e-5
+                        HighOrderMRI.rank_shared_adjoint!(rhs, op, data; sqrt_weights=w)
+                        @test Array(rhs) ≈ Array(ref'*CuArray(weights .* data)) rtol=1e-5
+                        @test all(iszero, Array(op'*CuArray(zero(data))))
+                        @test Array(op*x) ≈ expected rtol=1e-5
+                        @test N*x ≈ oracle rtol=1e-5
+                        gpu_signal = CuVector{ComplexF32}(undef, length(expected))
+                        mul!(gpu_signal, op, x)
+                        @test all(iszero, Array(op*zero(x)))
+                        @test Array(gpu_signal) ≈ expected rtol=1e-5
+                        HighOrderMRI.rank_shared_adjoint!(rhs, op, data; sqrt_weights=zero(w))
+                        @test all(iszero, Array(rhs))
+                        @test Array(op'*CuArray(data)) ≈ backward rtol=1e-5
+                        if storage === :packed24 && schedule === :coil_rank_compact
+                            params = Dict{Symbol,Any}(:solver=>HighOrderMRI.CGNR, :iterations=>3,
+                                :reg=>HighOrderMRI.L2Regularization(0.05f0), :reconSize=>dims)
+                            # A strided GPU destination must finish reading pinned
+                            # output before the next four-coil window reuses it.
+                            out = CUDA.zeros(ComplexF32, 2length(expected))
+                            mul!(@view(out[1:2:end]), op, x)
+                            @test Array(out)[1:2:end] ≈ expected rtol=1e-5
+                            @test all(iszero, Array(out)[2:2:end])
+                            # Fail one download while other workers still have
+                            # transfers queued, then reuse the same pipeline.
+                            partial = owned.pipeline.partial[1]
+                            saved = partial[1]
+                            try
+                                partial[1] = ComplexF32[]
+                                @test_throws HighOrderMRI.DistributedGPUWorkerError op*x
+                            finally
+                                partial[1] = saved
+                            end
+                            @test Array(op*x) ≈ expected rtol=1e-5
+                            host = reshape(copy(data), ns*nd, nc)
+                            CUDA.device!(last(gpus))
+                            image = recon_HOOp(op, host, w, params; release_backend=false)
+                            @test vec(host) == data
+                            @test op.normal_backend.operator.state === owned
+                            @test CUDA.deviceid(CUDA.device()) == first(gpus)
+                            gpu_image = recon_HOOp(op, CuArray(host), CuArray(w), params; release_backend=false)
+                            @test image ≈ gpu_image rtol=1f-5
+                            @test op.normal_backend.operator.state === owned
+                            @test op.normal_backend.weights2 == abs2.(w)
+                            reference = recon_HOOp(ref, CuArray(host), CuArray(w), params)
+                            @test image ≈ reference rtol=1f-5
+                            @test_throws DimensionMismatch recon_HOOp(op, host, w[2:end], params; release_backend=false)
+                        end
+                        pipe = owned.pipeline
+                        @test !isempty(pipe.buffers)
+                        @test all(s -> s.execution.fused && s.q !== op.q, owned.shards)
+                        @test all(s -> size(s.csm, 2) == 0, owned.shards)
+                        jobs = [worker.task for worker in owned.workers]
+                        close(op)
+                        close(op)
+                        @test owned.released && all(istaskdone, jobs)
+                        @test isempty(pipe.buffers) && isempty(pipe.workers)
+                        @test_throws ErrorException N*x
+                    end
                 finally
                     close(op)
                     close(ref)

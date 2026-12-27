@@ -69,9 +69,9 @@ end
 """
 Configuration and owned state for a low-rank reconstruction backend.
 
-The first `normalOperator` request initializes the workers. Rank distribution
+By default the first `normalOperator` request initializes the workers. Rank distribution
 and `channel_storage=:local` also initialize on a forward or adjoint request.
-Until then, this object holds only the execution configuration.
+Fixed-rank Packed24 W-CUR can prepare scheduled rank workers during construction.
 
 The parent `HighOrderLowRankOp` owns `operator` and its persistent GPU workers.
 Shared and streamed per-readout adjoints can reuse channel/readout workers
@@ -475,13 +475,21 @@ has no separate `primary_gpu` keyword. Request at least two IDs for
   sample batch, partial forward signals are copied to host buffers, summed,
   and broadcast to the workers before weighting and the adjoint. This retains
   the cross-rank terms of `Aᴴ Wᴴ W A`. Image contributions are also summed
-  through host buffers. Channel/readout normal products likewise stage
+  through host buffers. For the full-batch pruned rank path, optional
+  `normal_options.schedule` accepts `:balanced` (disjoint columns),
+  `:coil_rank` (fewer participating devices per coil) or `:coil_rank_compact`
+  (fewer copies of the factors). Without this option the original rank
+  partition is used. Channel/readout normal products likewise stage
   image broadcasts and reductions through the host.
 
 By default, channel/readout workers initialize on the first normal request.
 Selected adjoint paths reuse them afterward. A standalone forward uses the
 parent's single-device path. Rank mode and `channel_storage=:local` initialize
-workers on the first forward, adjoint or normal request.
+workers on the first forward, adjoint or normal request. With an explicit
+pruned rank schedule, fixed-rank Packed24 W-CUR can prepare the FFT grids
+during basis construction and deploy the workers after the basis audit.
+An explicit `max_memory_bytes` or insufficient free device memory keeps
+initialization lazy.
 Allow at least one Julia default thread per active
 GPU worker, and a coordinator thread where possible.
 
@@ -901,10 +909,41 @@ function HighOrderLowRankOp(
         if weighted_cur
             resident_host_bytes = sizeof(csm_host) + sizeof(mask_idx_host) + sizeof(bf_host) +
                 sizeof(times_host) + sizeof(fieldmap_host) + sizeof(bf_err_host) + sizeof(kspha_err_host)
-            result = joint_weighted_cur_spatial_basis(times_host, fieldmap_host, bf_err_host, kspha_err_host;
-                epsilon_H, arrayType, gpus, host_master,
-                rank_max=rank_cap, seed=rsvd_seed, chunk_size=rsvd_chunk, resident_host_bytes,
-                adaptive_options...)
+            scheduled = normal_distribution === :rank && haskey(normal_options, :schedule)
+            fixed = get(adaptive_options, :fixed_rank, nothing)
+            pipeline_packed = scheduled && get(adaptive_options, :spatial_storage, :dense) === :packed24
+            function build_weighted(host_bytes)
+                built = joint_weighted_cur_spatial_basis(times_host, fieldmap_host, bf_err_host, kspha_err_host;
+                    epsilon_H, arrayType, gpus, host_master, pipeline_packed,
+                    rank_max=rank_cap, seed=rsvd_seed, chunk_size=rsvd_chunk, resident_host_bytes=host_bytes,
+                    adaptive_options...)
+                if !isnothing(joint_basis_report)
+                    joint_basis_report[] = (; (k => v for (k, v) in pairs(built) if k ∉ (:q, :S))...)
+                end
+                built.construction_status === :computed || error("Weighted CUR basis construction failed: $(built.failure_reason)")
+                return built
+            end
+            if pipeline_packed && !isnothing(fixed) && isnothing(get(adaptive_options, :max_memory_bytes, nothing))
+                nodes = -Array{T,3}(kspha[nfft_term_range, :, :]) .* reshape(voxel_spacing, :, 1, 1)
+                nworker = min(length(gpus), fixed, nCha)
+                try
+                    return with_rank_plans(nodes, mask_idx_host, MatrixSize, gpus, nworker, normal_options) do preparation
+                        built = build_weighted(resident_host_bytes + sizeof(nodes))
+                        CUDA.device!(primary_gpu) do
+                            fold_rank_shared_phases!(built.q, kspha, nodes, MatrixSize, nVox, nfft_center_correction)
+                            rank_shared_operator(built.q, built.S, csm_host, mask_idx_host, nodes, MatrixSize, L_rank;
+                                gpus, sample_batch_size=normal_sample_batch_size, options=normal_options, verbose, preparation)
+                        end
+                    end
+                catch
+                    if !isnothing(joint_basis_report) && joint_basis_report[].construction_status === :computed
+                        joint_basis_report[] = merge(joint_basis_report[], (;
+                            construction_status=:not_computed, failure_reason=:executor_setup))
+                    end
+                    rethrow()
+                end
+            end
+            result = build_weighted(resident_host_bytes)
         elseif dual_region
             allowed = (:max_extra_tiers, :max_seconds, :memory_fraction, :max_memory_bytes, :spatial_storage)
             all(k -> k in allowed, keys(adaptive_options)) ||
@@ -917,10 +956,10 @@ function HighOrderLowRankOp(
                 epsilon_H, arrayType, rank_max=effective_shared_rank_max,
                 seed=rsvd_seed, chunk_size=rsvd_chunk, adaptive_options...)
         end
-        joint_report = (; (k => v for (k, v) in pairs(result) if k ∉ (:q, :S))...)
-        isnothing(joint_basis_report) || (joint_basis_report[] = joint_report)
+        if !weighted_cur && !isnothing(joint_basis_report)
+            joint_basis_report[] = (; (k => v for (k, v) in pairs(result) if k ∉ (:q, :S))...)
+        end
         if result.construction_status !== :computed
-            weighted_cur && error("Weighted CUR basis construction failed: $(result.failure_reason)")
             if dual_region
                 isnothing(result.S) || _dual_region_projection_free_storage!(result.S)
                 error("Dual-region basis construction failed: $(result.failure_reason)")

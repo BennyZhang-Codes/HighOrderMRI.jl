@@ -117,7 +117,7 @@ function _weighted_cur_build(A::Matrix{Float32}, P::Matrix{Float32}, roi, offset
     max_seconds::Real=1800.0, retain_indices::Bool=false, seed::Int=1234,
     chunk_size::Int=4096, gpus::Vector{Int}=Int[], host_master::Bool=false,
     samples=nothing, panels=nothing, resident_host_bytes::Integer=0,
-    memory=nothing,
+    memory=nothing, pipeline_packed::Bool=false,
     started=time_ns(), stages=Dict{Symbol,Float64}(),
 )
     _weighted_cur_validate(epsilon_H, rank_max, fixed_rank, spatial_storage, memory_fraction,
@@ -244,7 +244,7 @@ function _weighted_cur_build(A::Matrix{Float32}, P::Matrix{Float32}, roi, offset
                 memory_fraction, device_memory_bytes=max_memory_bytes,
                 primary_memory_bytes=isempty(gpus) || host_master ? nothing : memory.backend_budget-Int(q_bytes),
                 assembly=isempty(gpus) || host_master ? :host : :primary,
-                check_budget, reuse_dense_workspace=true)
+                check_budget, reuse_dense_workspace=true, pipeline_packed)
             S = factor.S
             return factor
         end

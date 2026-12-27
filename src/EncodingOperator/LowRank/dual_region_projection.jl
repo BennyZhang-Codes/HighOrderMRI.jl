@@ -259,6 +259,22 @@ function _dual_region_pinned_array!(buffers, ::Type{T}, dims::Int...) where T
     return unsafe_wrap(Array, Ptr{T}(pointer(buffer)), dims; own=false)
 end
 
+# These raw host allocations have no finalizer. Try every release even if
+# the driver reports an earlier asynchronous error on one of them.
+function free_pinned_buffers!(buffers)
+    failures = CompositeException()
+    for buffer in buffers
+        try
+            CUDA.free(buffer)
+        catch err
+            push!(failures, err)
+        end
+    end
+    empty!(buffers)
+    isempty(failures) || throw(failures)
+    return nothing
+end
+
 function _dual_region_project_full_shard!(part, host_input, P, Acal, co, shard, gpu, plan, worker_hook, check_budget)
     CUDA.device!(gpu) do
         remote_input = scratch = local_S = nothing
@@ -353,7 +369,7 @@ function _dual_region_project_full_shards!(target, P, calibrations, coefficients
                 CUDA.synchronize()
             finally
                 isempty(parts) || _dual_region_projection_free_storage!(first(parts))
-                foreach(CUDA.free, buffers)
+                free_pinned_buffers!(buffers)
             end
         end
         return true
@@ -383,7 +399,7 @@ function _dual_region_parallel_spatial(P, Acal, co;
     chunk_size::Int=4096, memory_budget_bytes::Int=typemax(Int),
     memory_fraction::Real=0.7, primary_memory_bytes=nothing,
     device_memory_bytes=nothing, assembly::Symbol=:auto, worker_hook=nothing,
-    check_budget=nothing, reuse_dense_workspace::Bool=false,
+    check_budget=nothing, reuse_dense_workspace::Bool=false, pipeline_packed::Bool=false,
 )
     size(P, 2) == size(Acal, 2) && size(Acal, 1) == size(co, 1) ||
         throw(DimensionMismatch("spatial projection feature/calibration dimensions"))
@@ -422,7 +438,12 @@ function _dual_region_parallel_spatial(P, Acal, co;
             coefficients = [on_device(co, gpu) ? co : host_co for gpu in plan.gpus]
             full_shards = _dual_region_project_full_shards!(target, P, calibrations, coefficients, plan, worker_hook, check_budget)
         end
-        if !isempty(plan.gpus) && !full_shards
+        segments = pipeline_packed && !isnothing(host_Acal) && !isnothing(host_co) ?
+            _weighted_cur_segment_plan(plan, P, size(co, 2)) : nothing
+        staged = !isnothing(segments) && _weighted_cur_segments!(target, P, host_Acal, host_co,
+            segments, worker_hook, check_budget)
+        allocation = staged ? segments : plan
+        if !isempty(plan.gpus) && !full_shards && !staged
             # @sync waits for every worker even when one fails, before the
             # coordinator releases the shared target or restores its device.
             @sync for (gpu, shard) in zip(plan.gpus, plan.shards)
@@ -443,14 +464,14 @@ function _dual_region_parallel_spatial(P, Acal, co;
         completed = true
         return (; S=target, spatial_block, diagnostics=(;
             storage, element_type=:ComplexF32, projection_backend=isempty(plan.gpus) ? :cpu : :cuda,
-            assembly=plan.assembly, full_shards, residency=isnothing(primary_gpu) ? :host : :gpu,
+            assembly=staged ? :host_segments : plan.assembly, full_shards, residency=isnothing(primary_gpu) ? :host : :gpu,
             primary_gpu, gpus=plan.gpus, shard_ranges=plan.shards,
             bytes=plan.output_bytes, scratch_rows=plan.chunk_size,
             device_available_bytes=plan.device_available_bytes,
             device_budget_bytes=plan.device_budget_bytes,
             primary_budget_bytes=plan.primary_budget_bytes,
-            host_peak_estimate=plan.host_peak_estimate,
-            primary_peak_estimate=plan.primary_peak_estimate,
+            host_peak_estimate=allocation.host_peak_estimate,
+            primary_peak_estimate=allocation.primary_peak_estimate,
             full_host_factor=plan.assembly === :host_tiled,
             worker_count=length(plan.shards)))
     finally

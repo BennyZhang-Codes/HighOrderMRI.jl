@@ -74,3 +74,47 @@ using Random
         end
     end
 end
+
+@testset "Weighted CUR segmented Packed24 return" begin
+    H = HighOrderMRI
+    rng = Xoshiro(3058)
+    P = randn(rng, Float32, 513*32+17, 3)
+    A = randn(rng, Float32, 8, 3)
+    co = randn(rng, ComplexF64, 8, 3)
+    project(features; kwargs...) = H._dual_region_parallel_spatial(features, A, co;
+        storage=:packed24, assembly=:host, chunk_size=32, kwargs...)
+    cpu = project(P[1:65, :]; pipeline_packed=true)
+    @test cpu.diagnostics.assembly === :host_tiled
+    @test cpu.diagnostics.projection_backend === :cpu
+
+    if get(ENV, "HIGHORDERMRI_TEST_PACKED_EXECUTION", "false") == "true" && CUDA.functional()
+        ids = parse.(Int, split(get(ENV, "HIGHORDERMRI_TEST_GPUS", "0"), ','))
+        caller = CUDA.device()
+        # Cancel after the first asynchronous transfer was queued. Retry with
+        # the same device and exercise slot reuse plus a partial scale block.
+        count = Threads.Atomic{Int}(0)
+        deadline() = Threads.atomic_add!(count, 1) >= 260 ? error("test segment deadline") : nothing
+        @test_throws CompositeException project(P; gpus=ids[1:1], pipeline_packed=true, check_budget=deadline)
+        @test CUDA.device() == caller
+        for gpus in (ids[1:1], ids)
+            tiled = project(P; gpus)
+            staged = project(P; gpus, pipeline_packed=true)
+            @test tiled.diagnostics.assembly === :host_tiled
+            @test staged.diagnostics.assembly === :host_segments
+            @test staged.diagnostics.host_peak_estimate > tiled.diagnostics.host_peak_estimate
+            @test staged.diagnostics.primary_peak_estimate <= minimum(staged.diagnostics.device_budget_bytes)
+            @test staged.S.payload == tiled.S.payload
+            @test staged.S.scales == tiled.S.scales
+            @test CUDA.device() == caller
+        end
+        small = P[1:161, :]
+        tiled = project(small; gpus=ids)
+        for budget in ((; memory_budget_bytes=tiled.diagnostics.host_peak_estimate),
+                       (; device_memory_bytes=tiled.diagnostics.primary_peak_estimate))
+            fallback = project(small; gpus=ids, pipeline_packed=true, budget...)
+            @test fallback.diagnostics.assembly === :host_tiled
+            @test fallback.S.payload == tiled.S.payload
+            @test fallback.S.scales == tiled.S.scales
+        end
+    end
+end

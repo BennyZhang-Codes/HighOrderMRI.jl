@@ -1,3 +1,36 @@
+# The right-hand side is supported on the mask. Starting at zero, both
+# AᴴWᴴWA and scalar λI preserve this subspace. CGNR also limits iterations
+# to the column count, so keep the full grid if that limit could change.
+function use_masked_rank_cgnr(params, nvox)
+    reg = params[:reg]
+    x0 = get(params, :x0, 0)
+    return reg isa L2Regularization{<:Real} && isfinite(reg.λ) && reg.λ >= 0 &&
+        x0 isa Number && iszero(x0) && params[:iterations] <= nvox
+end
+
+function masked_rank_normal(op::HighOrderLowRankOp, weights2)
+    op.normal_backend.distribution === :rank && haskey(op.normal_backend.options, :schedule) ||
+        throw(ArgumentError("masked CG requires a scheduled rank backend"))
+    # Only this fresh view has masked dimensions. The worker state, public
+    # operator and any existing normal views retain their full grid sizes.
+    normal = normalOperator(op, weights2)
+    normal.nrow = normal.ncol = op.nVox
+    return normal
+end
+
+function masked_rank_rhs(op::HighOrderLowRankOp{T}, data) where {T}
+    CUDA.device!(op.normal_backend.primary_gpu)
+    rhs = CuVector{Complex{T}}(undef, op.nVox)
+    return rank_shared_adjoint!(rhs, op, data; weighted_rhs=true)
+end
+
+function expand_rank_image(op::HighOrderLowRankOp, x)
+    image = zeros(eltype(x), size(op, 2))
+    image[op.mask_idx] = Array(x)
+    return image
+end
+
+
 """
     recon_HOOp(HOOp::HOOp{Complex{T}},
         Data::AbstractArray{Complex{T}, 2},
@@ -27,13 +60,18 @@ a CPU `Array` reshaped to `recParams[:reconSize]`.
 
 For CUDA low-rank reconstruction and resident explicit backends, pass data
 and weights as CUDA arrays on the primary GPU to match the solver's CUDA
-storage. With the optional `channel_storage=:local` backend, CGNR with
-`NoNormalization()` also accepts a CPU data matrix and raw weights. Each
-worker forms its part of the weighted right-hand side from its own coils.
+storage. With `channel_storage=:local` or an explicit pruned rank schedule,
+CGNR with `NoNormalization()` also accepts a CPU data matrix and raw weights.
+Workers form the weighted right-hand side using the normal operator's
+`abs2(weight)` on each sample. Scheduled rank workers use the same host
+weight calculation for CPU and CUDA inputs and require a zero start. With scalar
+L2 regularization, scheduled rank CGNR works on masked voxels when the
+iteration limit fits the mask. The returned image is zero outside the mask.
 
-For `HighOrderLowRankOp`, the first normal request initializes the workers.
-Local channel and rank execution can also start on a forward or adjoint
-request. By default, the wrapper releases the owned backend in a
+For `HighOrderLowRankOp`, workers normally start on the first normal
+request. Local channel and rank execution can also start on a forward or
+adjoint request. Fixed-rank Packed24 W-CUR can prepare scheduled rank
+workers during construction. The wrapper releases the owned backend in a
 `finally` block, including when reconstruction throws an exception.
 
 Set `release_backend=false` to retain that backend for another reconstruction
@@ -59,7 +97,9 @@ function recon_HOOp(
 ) where T<:AbstractFloat
     try
         local_channels = HOOp isa HighOrderLowRankOp && local_channel_storage(HOOp.normal_backend.options)
-        if local_channels
+        scheduled_rank = HOOp isa HighOrderLowRankOp && HOOp.normal_backend.distribution === :rank &&
+            haskey(HOOp.normal_backend.options, :schedule)
+        if local_channels || scheduled_rank
             CUDA.device!(HOOp.normal_backend.primary_gpu)
         elseif HOOp isa HighOrderLowRankOp && HOOp.q isa CuArray
             primary_gpu = first(HOOp.normal_backend.gpus)
@@ -76,18 +116,37 @@ function recon_HOOp(
 
         recoParams = merge(defaultRecoParams(), recParams)
 
-        if local_channels && Data isa Matrix
-            recParams[:solver] === CGNR && recoParams[:normalizeReg] isa NoNormalization ||
+        plain_cgnr = get(recParams, :solver, nothing) === CGNR &&
+            get(recoParams, :normalizeReg, nothing) isa NoNormalization
+        if (local_channels && Data isa Matrix) ||
+                (scheduled_rank && plain_cgnr && Data isa Union{Matrix,CuMatrix})
+            plain_cgnr ||
                 throw(ArgumentError("host channel data require CGNR with NoNormalization(); use CUDA inputs for other solvers"))
             size(Data) == (HOOp.nSam * HOOp.nDyn, HOOp.nCha) && length(weight) == size(Data,1) ||
                 throw(DimensionMismatch("inconsistent channel data or weights"))
-            # CGNR's normal-only entry accepts AᴴWᴴWy. Keep the measurements
-            # on the host and transfer each worker's contiguous coil range once.
-            normal = normalOperator(HOOp, abs2.(Array(weight)))
-            rhs = CuVector{Complex{T}}(undef, size(HOOp, 2))
-            multi_gpu_highorder_adjoint!(rhs, HOOp.normal_backend.operator.state, vec(Data); weighted_rhs=true)
+            # The normal-only CGNR entry in supported solver versions starts
+            # from zero. Do not silently discard a requested nonzero image.
+            if scheduled_rank && haskey(recParams, :x0) && !iszero(recParams[:x0])
+                throw(ArgumentError("scheduled rank CGNR requires a zero initial image"))
+            end
+            # CGNR's normal-only entry accepts AᴴWᴴWy. Compute WᴴW in the same
+            # precision and order when reusing a schedule with host or CUDA data.
+            weights2 = abs2.(Array(weight))
+            masked = scheduled_rank && HOOp.nVox < size(HOOp, 2) && use_masked_rank_cgnr(recoParams, HOOp.nVox)
+            normal = masked ? masked_rank_normal(HOOp, weights2) : normalOperator(HOOp, weights2)
+            if masked
+                rhs = masked_rank_rhs(HOOp, vec(Data))
+            else
+                rhs = CuVector{Complex{T}}(undef, size(HOOp, 2))
+                if scheduled_rank
+                    rank_shared_adjoint!(rhs, HOOp, vec(Data); weighted_rhs=true)
+                else
+                    multi_gpu_highorder_adjoint!(rhs, HOOp.normal_backend.operator.state, vec(Data); weighted_rhs=true)
+                end
+            end
             solver = createLinearSolver(CGNR; AHA=normal, reg=recParams[:reg], recoParams...)
-            return Array(reshape(solve!(solver, rhs), recParams[:reconSize]))
+            x = solve!(solver, rhs)
+            return reshape(masked ? expand_rank_image(HOOp, x) : Array(x), recParams[:reconSize])
         end
 
         _, nCha = size(Data)

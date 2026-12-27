@@ -48,13 +48,23 @@ An adjoint backprojection alone does not solve this objective.
 
 For CUDA LowRank and resident explicit execution, place the data matrix and
 raw weight vector on `first(gpus)` using the operator's complex precision.
-With [local coil storage](/guide/multi-gpu#local-coil-storage), CGNR and
-`NoNormalization()`, a CPU `Matrix{ComplexF32}` and raw weight vector are
-also supported. Workers form $A^H W^H W y$ by coil group and pass the sum
-to CGNR with the same weighted normal. Supply raw, unsquared weights and
-unweighted measurements in both cases. The wrapper returns a CPU image. The legacy explicit kernel path instead uses
+With [local coil storage](/guide/multi-gpu#local-coil-storage) or an explicit
+[pruned rank schedule](/guide/multi-gpu#pruned-fft-on-rank-workers), CGNR with
+`NoNormalization()` also accepts a CPU `Matrix{ComplexF32}` and raw weight
+vector. Workers form $A^H W^H W y$ with the weights bound to the normal.
+Supply unsquared weights and unweighted measurements in both cases.
+The wrapper returns a CPU image. The legacy explicit kernel path uses
 host solver vectors. See [resource ownership](/reference/resources).
 
+With an explicit pruned rank schedule, `Matrix` or `CuMatrix` data and
+`NoNormalization()`, CGNR starts at zero. The wrapper rejects a nonzero
+`recParams[:x0]` for this path. CGNR can store the right-hand side and
+iterates on masked voxels alone for a partial mask, a scalar zero start,
+a finite nonnegative scalar L2 weight and at most `count(mask)` iterations.
+The weighted normal and scalar L2 term preserve zero values outside the
+mask. The wrapper restores those zeros in the returned image. Other supported
+configurations keep full-grid vectors. The public operator and its normal
+always retain their full image dimensions.
 
 ## API
 

@@ -40,9 +40,13 @@ function validate_highorder_normal_options(method, options, distribution=:single
     isempty(options) && return nothing
     rank = distribution === :rank && method === :standard
     rank || method === :batched || throw(ArgumentError("normal_options requires batched or rank-sharded execution"))
-    allowed = rank ? (:fft, :native_ptx, :vkfft_library) :
+    allowed = rank ? (:fft, :native_ptx, :vkfft_library, :schedule) :
         (:fft, :native_ptx, :vkfft_library, :coefficient_cache_bytes, :channel_storage, :gather)
     all(key -> key in allowed, keys(options)) || throw(ArgumentError("unsupported normal_options key"))
+    if haskey(options, :schedule)
+        options.schedule in (:balanced, :coil_rank, :coil_rank_compact) ||
+            throw(ArgumentError("rank schedule must be :balanced, :coil_rank or :coil_rank_compact"))
+    end
     if haskey(options, :channel_storage)
         distribution === :channel && local_channel_storage(options) ||
             throw(ArgumentError("channel_storage=:local requires batched channel execution"))
