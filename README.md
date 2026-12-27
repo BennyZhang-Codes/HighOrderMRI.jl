@@ -92,18 +92,26 @@ provides the complete guide and API reference.
 
 ## Demo
 
-To reconstruct the measured 2D spiral data with [Weighted CUR](demo/WeightedCUR2D.jl),
-install MAT.jl in your shared Julia environment if needed.
+The [2D Weighted CUR demo](demo/WeightedCUR2D.jl) reads the measured data
+with MAT.jl. The EPI example also uses NonuniformFFTs.jl because some
+measured nodes fall outside the range accepted by NFFT.jl on the CPU.
+Install the demo dependencies in your shared Julia environment if needed.
 
 ```bash
 julia --project=@v#.# -e 'using Pkg; Pkg.add("MAT")'
 julia --project=. demo/WeightedCUR2D.jl Spiral cpu
+julia --project=@v#.# -e 'using Pkg; Pkg.add(name="NonuniformFFTs", version="0.9.6")'
+julia --project=. demo/WeightedCUR2D.jl EPI cpu
 ```
 
 The script saves the complex image and a magnitude preview in `results/`.
 Replace `cpu` with a CUDA device ID or a comma-separated list of IDs.
-Both acquisitions are single-shot. In the bundled `EPI` case, the selected
-rank fails the independent 1% phase check, so the script stops before CG.
+Both acquisitions are single-shot. The spiral example selects the rank
+automatically. For the bundled EPI data, automatic selection at 1% gives
+rank 30, which fails the independent phase check. The EPI example uses
+rank 33, selected with a 0.75% target on the development samples.
+Both examples require the independent phase error to stay within 1%
+in the full mask and the high off-resonance region before CG starts.
 
 ### Nominal and measured fields
 
