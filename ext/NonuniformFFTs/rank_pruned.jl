@@ -20,24 +20,10 @@ mutable struct RankPrunedWorkspace{M,F}
 end
 
 function Base.close(w::RankPrunedWorkspace)
-    w.released && return nothing
-    w.released = true
-    try
-        close(w.fft)
-    finally
-        try
-            finalize(w.native_module)
-        finally
-            # reinterpret created a separate CuArray reference. The shard
-            # still owns k_weighted and releases its reference separately.
-            isnothing(w.bitmap) || CUDA.unsafe_free!(w.bitmap)
-            isnothing(w.origins) || CUDA.unsafe_free!(w.origins)
-            for a in (w.buffer, w.records, w.tiles, w.index, w.forward_scale, w.adjoint_scale)
-                CUDA.unsafe_free!(a)
-            end
-        end
-    end
-    return nothing
+    # reshape and reinterpret own separate references to the plan grid and
+    # k_weighted. The shard releases its original references separately.
+    return close_pruned_execution!(w, (; w.records, w.tiles), w.buffer, w.index,
+        w.forward_scale, w.adjoint_scale, w.bitmap, w.origins)
 end
 
 function kernel_rank_bins!(codes, counts, fold, kernels, mode, points, dims, bins)
@@ -88,15 +74,15 @@ end
 
 function rank_point_table(p, dims, nt; packed=false)
     bins = Int32.(cld.(dims, 8))
-    counts = CUDA.zeros(Int32, prod(bins))
-    codes = offsets = records = nothing
+    counts = codes = offsets = records = nothing
+    tiles = NTuple{4,Int32}[]
     try
+        counts = CUDA.zeros(Int32, prod(bins))
         codes = CuVector{NTuple{2,Int32}}(undef, nt)
         @cuda threads=256 blocks=cld(nt,256) kernel_rank_bins!(codes, counts, p.point_transform_fold,
             p.kernels, p.kernel_evalmode, p.points, dims, bins)
         sizes = Array(counts)
         starts = cumsum(sizes) .- sizes
-        tiles = NTuple{4,Int32}[]
         for (tile, n) in enumerate(sizes)
             n == 0 && continue
             x = rem(tile-1, bins[1])*8
@@ -111,14 +97,16 @@ function rank_point_table(p, dims, nt; packed=false)
         perm = Bool(NonuniformFFTs.get_sort_points(p.blocks)) ? NonuniformFFTs.get_pointperm(p.blocks) : nothing
         @cuda threads=256 blocks=cld(nt,256) kernel_rank_points!(records, codes, offsets,
             p.point_transform_fold, p.kernels, p.kernel_evalmode, p.points, dims, perm, packed)
+    catch
+        release_pruned_resources!(counts, codes, offsets, records; setup_failed=true)
+        rethrow()
+    end
+    try
+        release_pruned_resources!(counts, codes, offsets)
         return (; records, tiles=CuArray(tiles))
     catch
-        isnothing(records) || CUDA.unsafe_free!(records)
+        release_pruned_resources!(records; setup_failed=true)
         rethrow()
-    finally
-        for a in (counts, codes, offsets)
-            isnothing(a) || CUDA.unsafe_free!(a)
-        end
     end
 end
 
@@ -182,7 +170,7 @@ function rank_bitmap(mask, index_map, dims)
         invalid = only(copyto!(Vector{UInt64}(undef,1), 1, words, length(words), 1))
         iszero(invalid) && return words
     catch
-        CUDA.unsafe_free!(words)
+        release_pruned_resources!(words; setup_failed=true)
         rethrow()
     end
     CUDA.unsafe_free!(words)
@@ -201,13 +189,13 @@ function H.rank_pruned_workspace(plan::NonuniformFFTs.NFFTPlan{Float32,3}, mask_
         throw(ArgumentError("insufficient device memory for rank interpolation tables"))
 
     left, right = pruned_zero_intervals(p)
-    buffer = reshape(grid, dims..., 1)
-    fft = native_module = records = tiles = index = bf = ba = bitmap = nothing
+    buffer = fft = native_module = point_table = index = bf = ba = bitmap = nothing
     try
+        buffer = reshape(grid, dims..., 1)
         native_module = CD.CuModule(read(options.native_ptx, String))
         fused = haskey(options, :schedule)
         gather, spread, packed = rank_kernels(native_module, fused, dims)
-        (; records, tiles) = rank_point_table(p, dims, nt; packed)
+        point_table = rank_point_table(p, dims, nt; packed)
         index = CuVector{Int32}(undef, nv)
         bf = CuVector{Float32}(undef, nv)
         ba = similar(bf)
@@ -218,14 +206,11 @@ function H.rank_pruned_workspace(plan::NonuniformFFTs.NFFTPlan{Float32,3}, mask_
         prefactor = Float32(prod(map(NonuniformFFTs.Kernels.gridstep, p.kernels)))
         fft = PrunedFFTPlan(buffer, options.vkfft_library, left, right; aim_threads=fused ? 512 : 256)
         fused && (bitmap = rank_bitmap(mask_idx, p.index_map, dims))
-        return RankPrunedWorkspace(fft, buffer, native_module, gather, spread, records, tiles,
-            index, bf, ba, prefactor, fused, packed, bitmap, nothing, false)
+        return RankPrunedWorkspace(fft, buffer, native_module, gather, spread, point_table.records,
+            point_table.tiles, index, bf, ba, prefactor, fused, packed, bitmap, nothing, false)
     catch
-        isnothing(fft) || close(fft)
-        isnothing(native_module) || finalize(native_module)
-        for a in (buffer, records, tiles, index, bf, ba, bitmap)
-            isnothing(a) || CUDA.unsafe_free!(a)
-        end
+        release_pruned_resources!(buffer, index, bf, ba, bitmap;
+            fft, native_module, point_table, setup_failed=true)
         rethrow()
     end
 end

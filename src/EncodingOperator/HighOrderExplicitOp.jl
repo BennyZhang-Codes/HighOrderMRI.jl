@@ -10,6 +10,10 @@ positive phase, mask, sample/coil ordering and voxel normalization.
 """
 abstract type HighOrderExplicitOp{T} <: HOOp{T} end
 
+function LinearOperatorCollection.normalOperator(op::HighOrderExplicitOp, weights=nothing; kwargs...)
+    return standard_normal_operator(op, weights)
+end
+
 """
     HighOrderExplicitOp(grid::Grid{T}, kspha::AbstractMatrix{T},
         times::AbstractVector{T}; implementation::Symbol=:array,
@@ -49,3 +53,9 @@ function HighOrderExplicitOp(
     implementation === :kernel && return CUDAExplicitOp(grid, kspha, times; kwargs...)
     throw(ArgumentError("implementation must be :array or :kernel"))
 end
+
+include("Explicit/direct_kernels.jl")
+include("Explicit/array_operator.jl")
+include("Explicit/kernel_operator.jl")
+include("Explicit/resident_operator.jl")
+include("Explicit/multi_gpu_operator.jl")

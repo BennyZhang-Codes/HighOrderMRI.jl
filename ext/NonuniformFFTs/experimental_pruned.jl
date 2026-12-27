@@ -30,21 +30,31 @@ function PrunedFFTPlan(buffer, path, left, right; aim_threads=256)
         finalizer(close,plan)
         return plan
     catch
-        handle == C_NULL || destroy == C_NULL || ccall(destroy,Cvoid,(Ptr{Cvoid},),handle)
-        Libdl.dlclose(library)
+        destroy_pruned_fft!(library, handle, destroy)
         rethrow()
     end
+end
+
+function destroy_pruned_fft!(library, handle, destroy)
+    try
+        handle == C_NULL || destroy == C_NULL || ccall(destroy, Cvoid, (Ptr{Cvoid},), handle)
+    finally
+        Libdl.dlclose(library)
+    end
+    return nothing
 end
 
 function Base.close(plan::PrunedFFTPlan)
     plan.handle == C_NULL && return nothing
     CUDA.context!(plan.context) do
-        CUDA.device_synchronize(; blocking=true)
-        ccall(plan.destroy,Cvoid,(Ptr{Cvoid},),plan.handle)
+        try
+            CUDA.device_synchronize(; blocking=true)
+        finally
+            library, handle = plan.library, plan.handle
+            plan.library = plan.handle = C_NULL
+            destroy_pruned_fft!(library, handle, plan.destroy)
+        end
     end
-    plan.handle = C_NULL
-    Libdl.dlclose(plan.library)
-    plan.library = C_NULL
     return nothing
 end
 
@@ -79,35 +89,51 @@ mutable struct PrunedHighOrderExecution{M,F,A,T}
     released::Bool
 end
 
-function release_pruned_resources!(fft,native_module,point_table,buffers...)
-    # The owning worker synchronizes before release. finalize removes the
-    # CuModule finalizer too, so its module is not unloaded a second time.
-    try
-        isnothing(fft) || close(fft)
-    finally
+function release_pruned_resources!(buffers...; fft=nothing, native_module=nothing,
+        point_table=nothing, setup_failed=false)
+    failures = CompositeException()
+    function release(f, resource)
+        isnothing(resource) && return nothing
         try
-            isnothing(native_module) || finalize(native_module)
-        finally
-            if !isnothing(point_table)
-                CUDA.unsafe_free!(point_table.records)
-                CUDA.unsafe_free!(point_table.tiles)
-            end
-            for a in buffers
-                isnothing(a) || CUDA.unsafe_free!(a)
+            f(resource)
+        catch err
+            if setup_failed
+                # Preserve the constructor error and its backtrace.
+                @warn "Failed to release a pruned FFT resource during setup" exception=(err, catch_backtrace())
+            else
+                push!(failures, err)
             end
         end
+        return nothing
+    end
+
+    release(close, fft)
+    # finalize also removes the CuModule finalizer, preventing a second unload.
+    release(finalize, native_module)
+    if !isnothing(point_table)
+        release(CUDA.unsafe_free!, point_table.records)
+        release(CUDA.unsafe_free!, point_table.tiles)
+    end
+    for buffer in buffers
+        release(CUDA.unsafe_free!, buffer)
+    end
+    length(failures) == 1 && throw(only(failures))
+    isempty(failures) || throw(failures)
+    return nothing
+end
+
+function close_pruned_execution!(execution, point_table, buffers...)
+    execution.released && return nothing
+    CUDA.context!(execution.fft.context) do
+        execution.released = true
+        release_pruned_resources!(buffers...; execution.fft, execution.native_module, point_table)
     end
     return nothing
 end
 
 function Base.close(execution::PrunedHighOrderExecution)
-    execution.released && return nothing
-    CUDA.context!(execution.fft.context) do
-        execution.released = true
-        release_pruned_resources!(execution.fft,execution.native_module,execution.point_table,
-            execution.metadata,execution.zero_tiles,execution.image_to_fft,execution.image_to_mask)
-    end
-    return nothing
+    return close_pruned_execution!(execution, execution.point_table, execution.metadata,
+        execution.zero_tiles, execution.image_to_fft, execution.image_to_mask)
 end
 
 function check_pruned_execution(execution)
@@ -192,23 +218,29 @@ function pruned_batched_plan(plan,starts,windows,ids,chunks,mask_idx,grid_size,o
             origins[entry] = UInt16(delta[1] | (delta[2]<<4) | (delta[3]<<8))
         end
     end
-    gpu_origins = CuArray(origins)
     needed = trues(prod(tiles))
     for i in axes(chunks,1)
         chunks[i,4] == 1 && (needed[chunks[i,3]] = false)
     end
-    metadata = if cached
-        point_ids === nothing && (point_ids = CuArray(ids))
-        coefficients = CuArray{Float32}(undef,12length(ids))
-        @cuda threads=256 blocks=cld(length(coefficients),256) kernel_pruned_coefficients!(
-            coefficients,point_ids,gpu_origins,windows,nt,dims)
-        CUDA.unsafe_free!(gpu_origins)
-        coefficients
-    else
-        gpu_origins
-    end
-    image_to_fft = image_to_mask = fft = native_module = zero_tiles = point_table = nothing
+    metadata = image_to_fft = image_to_mask = fft = native_module = zero_tiles = point_table = nothing
     try
+        if cached
+            gpu_origins = owned_ids = nothing
+            coefficients_ready = false
+            try
+                gpu_origins = CuArray(origins)
+                # The workspace normally supplies its own point IDs for the spread kernel.
+                isnothing(point_ids) && (point_ids = owned_ids = CuArray(ids))
+                metadata = CuArray{Float32}(undef,12length(ids))
+                @cuda threads=256 blocks=cld(length(metadata),256) kernel_pruned_coefficients!(
+                    metadata,point_ids,gpu_origins,windows,nt,dims)
+                coefficients_ready = true
+            finally
+                release_pruned_resources!(gpu_origins, owned_ids; setup_failed=!coefficients_ready)
+            end
+        else
+            metadata = CuArray(origins)
+        end
         image_to_fft = CUDA.zeros(Int32,prod(grid_size))
         image_to_mask = CUDA.zeros(Int32,prod(grid_size))
         @cuda threads=256 blocks=cld(prod(grid_size),256) kernel_pruned_image_maps!(
@@ -230,7 +262,8 @@ function pruned_batched_plan(plan,starts,windows,ids,chunks,mask_idx,grid_size,o
             plan.point_transform_fold,plan.cpu_use_atomics)
         return transformed,execution
     catch
-        release_pruned_resources!(fft,native_module,point_table,metadata,zero_tiles,image_to_fft,image_to_mask)
+        release_pruned_resources!(metadata, zero_tiles, image_to_fft, image_to_mask;
+            fft, native_module, point_table, setup_failed=true)
         rethrow()
     end
 end

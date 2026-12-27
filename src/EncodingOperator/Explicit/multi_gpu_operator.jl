@@ -10,6 +10,40 @@ struct ExplicitGPUShard{T,O<:ExplicitGPUOp{T}}
     host_signal::Matrix{Complex{T}}
 end
 
+# Preserve the setup exception even if one of the cleanup steps also fails.
+function try_explicit_setup_cleanup(f, args...)
+    try
+        f(args...)
+    catch err
+        @warn "Failed to clean up an explicit multi-GPU operator during setup" exception=(err, catch_backtrace())
+    end
+    return nothing
+end
+
+function cleanup_explicit_shard!(op, input, output, signal)
+    try_explicit_setup_cleanup(close, op)
+    for buffer in (input, output, signal)
+        isnothing(buffer) || try_explicit_setup_cleanup(CUDA.unsafe_free!, buffer)
+    end
+    return nothing
+end
+
+function ExplicitGPUShard(gpu_id::Int, rows::UnitRange{Int}, op::ExplicitGPUOp{T}) where {T}
+    input = output = signal = nothing
+    try
+        input = CUDA.zeros(Complex{T}, op.ncol)
+        output = CUDA.zeros(Complex{T}, op.ncol)
+        signal = CUDA.zeros(Complex{T}, op.nrow)
+        return ExplicitGPUShard(gpu_id, rows, op, input, output, signal,
+            zeros(Complex{T}, op.ncol), zeros(Complex{T}, length(rows), op.state.nCha))
+    catch
+        # No shard has reached the coordinator yet. The worker still owns
+        # the resident operator and any buffers allocated so far.
+        cleanup_explicit_shard!(op, input, output, signal)
+        rethrow()
+    end
+end
+
 function Base.close(shard::ExplicitGPUShard)
     shard.op.state.released && return nothing
     close(shard.op)
@@ -160,51 +194,57 @@ function ExplicitMultiGPUOp(grid::Grid{T}, kspha::AbstractMatrix{T}, times::Abst
     nGrid = prod(grid.matrixSize)
     nCha = size(csm, ndims(csm))
     ranges = [fld((i-1)*nSam, length(ids))+1:fld(i*nSam, length(ids)) for i in eachindex(ids)]
-    workers = DistributedGPUWorker[]
+    return build_explicit_multi_gpu_op(ids, T, nGrid, nSam, nCha) do i
+        rows = ranges[i]
+        op = ExplicitGPUOp(grid, kspha[:, rows], times[rows];
+            fieldmap, csm, mask, k_nominal=k_nominal[:, rows],
+            concomitant=isnothing(concomitant) ? nothing : concomitant[:, rows], kwargs...)
+        return ExplicitGPUShard(ids[i], rows, op)
+    end
+end
+
+function build_explicit_multi_gpu_op(make_shard, ids, ::Type{T}, nGrid, nSam, nCha) where {T}
+    previous_device = CUDA.device()
+    workers = sizehint!(DistributedGPUWorker[], length(ids))
     shards = Vector{Any}(undef, length(ids))
+    completed = Vector{Nothing}(undef, length(ids))
+    Mv = Mtu = nothing
     try
         for id in ids
             push!(workers, DistributedGPUWorker(id))
         end
         warn_if_insufficient_gpu_worker_threads(length(ids); operation=:explicit_encoding)
-        run_on_workers!(shards, workers; phase=:explicit_setup) do i
-            rows = ranges[i]
-            op = ExplicitGPUOp(grid, kspha[:, rows], times[rows];
-                fieldmap, csm, mask, k_nominal=k_nominal[:, rows],
-                concomitant=isnothing(concomitant) ? nothing : concomitant[:, rows], kwargs...)
-            try
-                return ExplicitGPUShard(ids[i], rows, op,
-                    CUDA.zeros(Complex{T}, nGrid), CUDA.zeros(Complex{T}, nGrid),
-                    CUDA.zeros(Complex{T}, length(rows)*nCha), zeros(Complex{T}, nGrid),
-                    zeros(Complex{T}, length(rows), nCha))
-            catch
-                close(op)
-                rethrow()
-            end
-        end
+        run_on_workers!(make_shard, shards, workers; phase=:explicit_setup)
+        typed_shards = [shard::typeof(first(shards)) for shard in shards]
+        CUDA.device!(first(ids))
+        state = ExplicitMultiGPUState(first(ids), workers, typed_shards, completed,
+            zeros(Complex{T}, nGrid), zeros(Complex{T}, nGrid), zeros(Complex{T}, nSam, nCha), false)
+        forward = (out, input) -> explicit_multi_forward!(out, state, input)
+        backward = (out, input) -> explicit_multi_adjoint!(out, state, input)
+        Mv = CUDA.zeros(Complex{T}, 0)
+        Mtu = CUDA.zeros(Complex{T}, 0)
+        return ExplicitMultiGPUOp{T,typeof(forward),typeof(backward),typeof(state)}(
+            nSam*nCha, nGrid, false, false, forward, nothing, backward, 0, 0, 0, Mv, Mtu, state)
     catch
-        # Successful shards can own a large cached P even if another worker
-        # fails. Release them before shutting down the persistent workers.
-        try
-            completed = Vector{Nothing}(undef, length(workers))
-            run_on_workers!(completed, workers; phase=:explicit_setup_cleanup) do i
-                isassigned(shards, i) && close(shards[i])
-                return nothing
+        isnothing(Mv) || try_explicit_setup_cleanup(CUDA.unsafe_free!, Mv)
+        isnothing(Mtu) || try_explicit_setup_cleanup(CUDA.unsafe_free!, Mtu)
+        # No jobs are submitted until all workers have started. After that,
+        # successful shards own their buffers even if the coordinator fails.
+        if length(workers) == length(ids)
+            try_explicit_setup_cleanup() do
+                run_on_workers!(completed, workers; phase=:explicit_setup_cleanup) do i
+                    if isassigned(shards, i)
+                        shard = shards[i]
+                        cleanup_explicit_shard!(shard.op, shard.input, shard.output, shard.signal)
+                    end
+                    return nothing
+                end
             end
-        finally
-            shutdown_distributed_workers!(workers)
         end
+        try_explicit_setup_cleanup(shutdown_distributed_workers!, workers)
+        try_explicit_setup_cleanup(CUDA.device!, previous_device)
         rethrow()
     end
-    typed_shards = [shard::typeof(first(shards)) for shard in shards]
-    state = ExplicitMultiGPUState(first(ids), workers, typed_shards, Vector{Nothing}(undef, length(ids)),
-        zeros(Complex{T}, nGrid), zeros(Complex{T}, nGrid), zeros(Complex{T}, nSam, nCha), false)
-    CUDA.device!(first(ids))
-    forward = (out, input) -> explicit_multi_forward!(out, state, input)
-    backward = (out, input) -> explicit_multi_adjoint!(out, state, input)
-    return ExplicitMultiGPUOp{T,typeof(forward),typeof(backward),typeof(state)}(
-        nSam*nCha, nGrid, false, false, forward, nothing, backward, 0, 0, 0,
-        CUDA.zeros(Complex{T}, 0), CUDA.zeros(Complex{T}, 0), state)
 end
 
 function Base.adjoint(op::ExplicitMultiGPUOp{T}) where {T}
@@ -215,16 +255,7 @@ end
 function LinearOperatorCollection.normalOperator(op::ExplicitMultiGPUOp{T}, weights=nothing; kwargs...) where {T}
     state = op.state
     state.released && throw(ArgumentError("operator is closed"))
-    raw = weights isa LinearOperatorCollection.WeightingOp ? weights.weights : weights
-    nSam, nCha = size(state.host_signal)
-    D = raw === nothing ? ones(T, nSam*nCha) : vec(Array(raw))
-    length(D) == nSam && (D = repeat(D, nCha))
-    length(D) == op.nrow || throw(DimensionMismatch("normal weights"))
-    all(isfinite, D) || throw(ArgumentError("normal weights must be finite"))
-    maximum(abs, imag.(D)) <= 10eps(T)*max(one(T), maximum(abs,D)) ||
-        throw(ArgumentError("normal weights must already be real nonnegative WᴴW"))
-    minimum(real.(D)) >= zero(T) || throw(ArgumentError("normal weights must be nonnegative"))
-    diagonal = reshape(D, nSam, nCha)
+    diagonal = explicit_normal_diagonal(T, weights, size(state.host_signal)...)
     results = Vector{Any}(undef, length(state.shards))
     run_on_workers!(results, state.workers; phase=:explicit_normal_setup) do i
         shard = state.shards[i]

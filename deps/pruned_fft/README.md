@@ -108,12 +108,12 @@ defaults to `:standard`.
 
 Native window and coefficient offsets must fit Int32; unsupported ranges are
 rejected before allocating the native metadata. The opt-in GPU tests in
-`test/HighOrderLowRank/test_pruned_normal.jl` cover independent FP64 FFT sums,
+`test/LowRank/Execution/pruned_normal.jl` cover independent FP64 FFT sums,
 weighted normals and adjoints, coil tails, multiple GPUs, cross-context close,
-and recovery from failed native setup. `test/HighOrderLowRank/test_rank_pruned.jl`
+and recovery from failed native setup. `test/LowRank/Execution/rank_pruned.jl`
 compares dense and Packed24 factors against the standard rank path, including
 repeated points, partial tiles, weighted RHS and cross-rank terms.
-`test/HighOrderLowRank/test_channel_pruned.jl` checks both gathers against
+`test/LowRank/Execution/channel_pruned.jl` checks both gathers against
 full-grid products, host and device inputs, coil tails and worker cleanup.
 Run the test suite in an environment
 with NonuniformFFTs 0.9.6 installed, setting `HIGHORDERMRI_TEST_PRUNED_NORMAL=true`,

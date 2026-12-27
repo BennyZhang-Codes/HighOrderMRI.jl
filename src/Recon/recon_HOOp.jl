@@ -1,9 +1,8 @@
 # The right-hand side is supported on the mask. Starting at zero, both
 # AᴴWᴴWA and scalar λI preserve this subspace. CGNR also limits iterations
 # to the column count, so keep the full grid if that limit could change.
-function use_masked_rank_cgnr(params, nvox)
+function use_masked_rank_cgnr(params, nvox, x0=get(params, :x0, 0))
     reg = params[:reg]
-    x0 = get(params, :x0, 0)
     return reg isa L2Regularization{<:Real} && isfinite(reg.λ) && reg.λ >= 0 &&
         x0 isa Number && iszero(x0) && params[:iterations] <= nvox
 end
@@ -28,6 +27,39 @@ function expand_rank_image(op::HighOrderLowRankOp, x)
     image = zeros(eltype(x), size(op, 2))
     image[op.mask_idx] = Array(x)
     return image
+end
+
+
+"""
+    cgnr_from_image(E, normal, data, x0, params)
+
+Solve for the correction to a nonzero initial image. With `E = W*A` and
+`data = W*y`, the initial residual is `Eᴴ*data - (Eᴴ*E + λI)*x0`.
+CGNR adds the same scalar L2 term when applying the normal to a direction.
+"""
+function cgnr_from_image(E, normal, data, x0, params)
+    reg = params[:reg]
+    params[:normalizeReg] isa NoNormalization && reg isa L2Regularization{<:Real} &&
+        isfinite(reg.λ) && reg.λ >= 0 ||
+        throw(ArgumentError("nonzero CGNR starts require NoNormalization() and a finite nonnegative scalar L2 weight"))
+
+    x = similar(data, size(E, 2))
+    if x0 isa Number
+        fill!(x, x0)
+    else
+        copyto!(x, vec(x0))
+    end
+    all(isfinite, x) || throw(ArgumentError("x0 must be finite in the reconstruction precision"))
+    iszero(params[:iterations]) && return x
+
+    rhs = adjoint(E) * data
+    rhs .-= normal * x
+    rhs .-= reg.λ .* x
+    iszero(rhs) && return x
+
+    solver = createLinearSolver(CGNR; AHA=normal, params...)
+    x .+= solve!(solver, rhs)
+    return x
 end
 
 
@@ -57,6 +89,10 @@ square-root density weights for this convention.
 Remaining solver settings are merged with MRIReco's `defaultRecoParams()`;
 select a solver and regularizer that are compatible. The returned image is
 a CPU `Array` reshaped to `recParams[:reconSize]`.
+
+CGNR starts at zero by default. With `NoNormalization()` and scalar L2
+regularization, `recParams[:x0]` can be a full image or a flattened vector.
+Scheduled rank execution and the local-channel CPU data path require a zero start.
 
 For CUDA low-rank reconstruction and resident explicit backends, pass data
 and weights as CUDA arrays on the primary GPU to match the solver's CUDA
@@ -116,7 +152,18 @@ function recon_HOOp(
 
         recoParams = merge(defaultRecoParams(), recParams)
 
-        plain_cgnr = get(recParams, :solver, nothing) === CGNR &&
+        is_cgnr = get(recParams, :solver, nothing) === CGNR
+        x0 = is_cgnr ? pop!(recoParams, :x0, 0) : 0
+        if !(x0 isa Number)
+            x0 isa AbstractArray && length(x0) == size(HOOp, 2) &&
+                (x0 isa AbstractVector || size(x0) == Tuple(recParams[:reconSize])) ||
+                throw(DimensionMismatch("x0 must be a full image or a vector of length $(size(HOOp, 2))"))
+        end
+        zero_start = iszero(x0)
+        if !zero_start && (scheduled_rank || (local_channels && Data isa Matrix))
+            throw(ArgumentError("scheduled rank and host channel CGNR require a zero initial image"))
+        end
+        plain_cgnr = is_cgnr &&
             get(recoParams, :normalizeReg, nothing) isa NoNormalization
         if (local_channels && Data isa Matrix) ||
                 (scheduled_rank && plain_cgnr && Data isa Union{Matrix,CuMatrix})
@@ -124,15 +171,11 @@ function recon_HOOp(
                 throw(ArgumentError("host channel data require CGNR with NoNormalization(); use CUDA inputs for other solvers"))
             size(Data) == (HOOp.nSam * HOOp.nDyn, HOOp.nCha) && length(weight) == size(Data,1) ||
                 throw(DimensionMismatch("inconsistent channel data or weights"))
-            # The normal-only CGNR entry in supported solver versions starts
-            # from zero. Do not silently discard a requested nonzero image.
-            if scheduled_rank && haskey(recParams, :x0) && !iszero(recParams[:x0])
-                throw(ArgumentError("scheduled rank CGNR requires a zero initial image"))
-            end
             # CGNR's normal-only entry accepts AᴴWᴴWy. Compute WᴴW in the same
             # precision and order when reusing a schedule with host or CUDA data.
             weights2 = abs2.(Array(weight))
-            masked = scheduled_rank && HOOp.nVox < size(HOOp, 2) && use_masked_rank_cgnr(recoParams, HOOp.nVox)
+            masked = scheduled_rank && HOOp.nVox < size(HOOp, 2) &&
+                use_masked_rank_cgnr(recoParams, HOOp.nVox, x0)
             normal = masked ? masked_rank_normal(HOOp, weights2) : normalOperator(HOOp, weights2)
             if masked
                 rhs = masked_rank_rhs(HOOp, vec(Data))
@@ -154,8 +197,12 @@ function recon_HOOp(
         W = WeightingOp(Complex{T}; weights=weight, rep=nCha)
         E = ∘(W, HOOp)
         EᴴE = normalOperator(E)
-        solver = createLinearSolver(recParams[:solver], E; AHA=EᴴE, reg=recParams[:reg], recoParams...,)
-        x = solve!(solver, Data)
+        if zero_start
+            solver = createLinearSolver(recParams[:solver], E; AHA=EᴴE, reg=recParams[:reg], recoParams...)
+            x = solve!(solver, Data)
+        else
+            x = cgnr_from_image(E, EᴴE, Data, x0, recoParams)
+        end
         return Array(reshape(x, recParams[:reconSize]))
     finally
         if release_backend && HOOp isa HighOrderLowRankOp
