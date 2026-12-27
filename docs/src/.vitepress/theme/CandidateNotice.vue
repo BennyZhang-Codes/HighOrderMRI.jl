@@ -8,21 +8,30 @@ const codeLabel = __DOCS_CODE_LABEL__
 <template>
   <aside v-if="candidate" class="candidate-notice" role="note">
     <strong>Local preview · unpublished</strong>
-    <span>Code baseline {{ codeLabel }} with local docstring and website changes. This preview is not the published documentation.</span>
+    <span>Working tree at <code>{{ codeLabel }}</code></span>
   </aside>
 </template>
 
 <style scoped>
 .candidate-notice {
-  margin: 0 0 24px;
-  padding: 12px 16px;
-  border: 1px solid var(--vp-c-divider);
-  border-left: 3px solid var(--vp-c-brand-1);
-  border-radius: 6px;
-  background: var(--vp-c-bg-soft);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 14px;
+  margin-bottom: 18px;
+  font-size: 12px;
+  line-height: 1.55;
   color: var(--vp-c-text-2);
-  font-size: 13px;
-  line-height: 1.6;
 }
-.candidate-notice strong { display: block; color: var(--vp-c-text-1); }
+strong { color: var(--vp-c-brand-1); font-weight: 600; }
+strong::before {
+  content: '';
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 7px;
+  background: currentColor;
+  border-radius: 50%;
+}
+code { font-size: 1em; }
 </style>

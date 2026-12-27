@@ -12,8 +12,10 @@ RPS means local read/phase/slice coordinates. PCS is the patient LPS frame;
 DCS is the device frame selected by the vendor table. FOV and translations are
 stored in metres. `T_PCS` is the slice/volume centre. Voxel spacing is `FOV/N`,
 and index $j=1,\ldots,N$ has local centre
-$(j-1-(N-1)/2)\,\mathrm{FOV}/N$. This differs from the position of the first
-voxel in a DICOM image. For physical image-coordinate definitions, see
+$(j-1-(N-1)/2)\,\mathrm{FOV}/N$. DICOM Image Position (Patient) gives
+the first voxel centre in the patient frame. To obtain that position for
+the first plane, apply `RPS2PCS` to the first local voxel centre and
+convert metres to millimetres. For physical image-coordinate definitions, see
 [DICOM PS3.3 C.7.6.2](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_C.7.6.2.html).
 
 The four coordinate-transform functions apply rotation and translation to
@@ -163,8 +165,9 @@ Complex input writes separate `name_mag.nii.gz` and `name_pha.nii.gz` files;
 phase is the principal angle in radians. The return is the magnitude affine.
 
 ::: warning Vector-of-geometries overload
-The overload accepting a vector sorts by `Idx_Slice` and uses those indices
-directly on the third image dimension. A geometry representing a multi-plane
+The overload accepting a vector sorts by `Idx_Slice` and applies the
+resulting permutation to the third image dimension. Before sorting,
+plane $j$ must correspond to geometry $j$, regardless of its slice label. A geometry representing a multi-plane
 slab can silently cause planes to be dropped. Descending physical centres can
 produce an affine with the wrong slice direction. Nonuniform spacing and
 in-plane offsets are also not validated.

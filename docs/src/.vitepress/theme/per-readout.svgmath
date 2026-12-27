@@ -1,0 +1,37 @@
+local
+  H_i\approx\class{time}{U_{i,L}}\class{space}{\widetilde V_i^{\mathsf H}},
+  \qquad \class{space}{\widetilde V_i}=V_{i,L}\Sigma_{i,L}
+
+first H_1
+
+second H_2
+
+last H_{N_{\mathrm{ro}}}
+
+u1 \class{time}{U_{1,L}}
+
+u2 \class{time}{U_{2,L}}
+
+un \class{time}{U_{N_{\mathrm{ro}},L}}
+
+v1 \class{space}{\widetilde V_1^{\mathsf H}}
+
+v2 \class{space}{\widetilde V_2^{\mathsf H}}
+
+vn \class{space}{\widetilde V_{N_{\mathrm{ro}}}^{\mathsf H}}
+
+f1 \mathcal F_1
+
+f2 \mathcal F_2
+
+fn \mathcal F_{N_{\mathrm{ro}}}
+
+y1 \class{time}{\widehat y_{1,c}}
+
+y2 \class{time}{\widehat y_{2,c}}
+
+yn \class{time}{\widehat y_{N_{\mathrm{ro}},c}}
+
+storage \class{space}{N_v L N_{\mathrm{ro}}}
+
+count N_{\mathrm{ro}}L

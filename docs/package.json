@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "docs:dev": "vitepress src",
+    "docs:dev": "vitepress dev src",
     "docs:build": "node build-site.mjs",
     "docs:build-site": "node build-site.mjs",
     "docs:preview": "julia --startup-file=no --project=publish publish/run.jl preview",
@@ -13,6 +13,7 @@
   },
   "devDependencies": {
     "markdown-it-mathjax3": "4.3.2",
+    "mathjax-full": "3.2.1",
     "mermaid": "11.17.1",
     "vitepress": "2.0.0-alpha.19"
   }

@@ -1,7 +1,28 @@
+<script setup>
+import ExplicitFigure from '../.vitepress/theme/ExplicitFigure.vue'
+</script>
+
 # Explicit reconstruction
 
-`HighOrderExplicitOp` is the Explicit family entry. It returns an existing
-concrete operator; it adds neither a new numerical model nor a workspace layer.
+`HighOrderExplicitOp` selects the implementation for the Explicit family.
+Use Array for a CPU reference. On a GPU, choose Array, the Direct kernel
+or GEMM with phase reuse.
+
+## Method overview
+
+<ExplicitFigure />
+
+**Figure 1. Explicit encoding and phase reuse.**
+(a) Each implementation evaluates the same [total phase](/theory/encoding-model#signal-model)
+in cycles for sample $j$ of readout $i$ and masked voxel $v$. The Direct kernel evaluates
+the phase again on the adjoint pass. (b) GEMM uses the same block $P_b$
+for both products. Each column of $Z$ contains one coil image. Here all
+coils use the same sample weights $W_b$. Starting
+from $U=0$, the adjoint adds each weighted block to $U$. The final division
+by $N_v$ combines the two factors of $1/\sqrt{N_v}$ in the forward and
+adjoint operators. The intermediate $Y_b$ is unnormalized.
+
+## Implementations
 
 | Implementation | Selection | Solver storage | Detail |
 |:--|:--|:--|:--|
@@ -11,20 +32,17 @@ concrete operator; it adds neither a new numerical model nor a workspace layer.
 | GEMM and phase-reuse (blocked) | `implementation=:kernel, backend=:blocked` | Primary GPU | [Phase reuse](/guide/explicit-gemm) |
 | GEMM and phase-reuse (cached) | `implementation=:kernel, backend=:cached` or `:cached_full` | Primary GPU | [Caching](/guide/explicit-gemm) |
 
-The method tree distinguishes Array from CUDA acceleration. The
-CUDA acceleration branch uses the existing selector `implementation=:kernel`; this name
-and its behavior are unchanged. Its computation paths are Direct kernel and GEMM and phase-reuse. `backend` chooses their execution modes.
-`phase_backend` chooses how matrix phase blocks are generated; `gemm_backend` chooses their matrix multiplication
-implementation. These choices do not introduce low-rank truncation.
-
-The default family selection is Array with the original `arrayType=CuArray`.
-For a CPU reference explicitly pass `arrayType=Array`. The CUDA
-implementation uses `backend=:legacy` by default. All Explicit operators
-are constructed through `HighOrderExplicitOp`.
+The default is `implementation=:array, arrayType=CuArray`. For a CPU
+reference pass `arrayType=Array`. CUDA acceleration requires
+`implementation=:kernel` and `arrayType=CuArray`. It defaults to
+`backend=:legacy`. For the three matrix backends, `phase_backend` selects
+how to generate phase blocks and `gemm_backend` selects the matrix
+multiplication implementation. All five backends evaluate the full selected phase.
 
 ## Readout layout
 
-Explicit implementations accept `(nTerm,N)` coefficients and `N` times.
+Explicit implementations accept `(nTerm,N)` coefficients and `N` times,
+where `nTerm` is 9 or 16 and `N = nSam * nDyn`.
 For several readouts of one image, flatten the sample/readout axes with samples
 varying fastest. Flatten data in the same order, retaining coils as the final
 axis. This combines all measurements without deleting samples or changing the
@@ -33,9 +51,14 @@ physical model. LowRank also accepts a separate readout axis directly.
 ## Common contracts
 
 All paths use the [same physical model](/theory/encoding-model), mask and
-symmetric voxel normalization. Pass raw square-root sample weights to
-`recon_HOOp`; `normalOperator(op,D)` instead receives the already squared
-diagonal. Derivative `kspha_dt` modes have a forward-only limitation described
+symmetric voxel normalization. Pass one raw complex weight per sample
+to `recon_HOOp`, for example a square-root density weight.
+`normalOperator(op, D)` receives the real nonnegative diagonal of $W^H W$.
+For Array and the legacy kernel, repeat the diagonal across coils with
+`D = repeat(abs2.(weights), nCha)`. Resident backends also accept a
+single block of `N` entries.
+
+Derivative `kspha_dt` modes have a forward-only limitation described
 in the Array and Direct kernel pages and must not be used for
 ordinary CG normals.
 

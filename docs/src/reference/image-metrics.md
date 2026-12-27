@@ -1,15 +1,16 @@
 # Reconstruction metrics
 
-Compare images on the same grid, mask and intensity convention. Raw complex
-NRMSE measures amplitude and phase differences; globally aligned metrics remove
-one fitted complex scale, and magnitude metrics discard phase. Report which
-choice you use. A small value against a reconstructed reference is not an
-independent physical validation of that reference.
+Compare images on the same grid with a common mask, intensity scale and
+phase convention. Raw complex NRMSE measures amplitude and phase differences.
+By default, magnitude metrics discard phase. With `align=true`, they first
+fit a complex scalar to the complex images. Spatial phase differences can
+therefore change the fitted amplitude and the reported magnitude metric.
 
 ## A complete CPU example
 
-This controlled example changes only a known global scale and phase. The aligned
-error is near zero by construction; it demonstrates the metric definitions.
+The first comparison changes the global scale and phase. The second introduces
+a quarter-cycle phase shift in a small region of interest (ROI) without
+changing its magnitude.
 
 ```julia
 using HighOrderMRI
@@ -24,17 +25,40 @@ metric_values = (
 )
 @assert metric_values.raw > 0
 @assert metric_values.aligned < 1e-12
+
+roi = falses(size(reference))
+roi[7:10, 7:10] .= true
+shifted = copy(reference)
+shifted[roi] .*= im
+roi_error = raw_complex_nrmse(shifted[roi], reference[roi])
+@assert roi_error ≈ sqrt(2)
+@assert iszero(magnitude_nrmse(shifted, reference))
 ```
 
-The newer functions take `(reconstruction, reference)`. The `HO_*` compatibility
-functions below use **reference first**. They have different validation rules:
-for example, normalized errors reject a zero reference norm, while unscaled
-`HO_MSE` does not need a reference norm. No helper applies a mask internally.
-SSIM copies magnitudes to CPU storage and uses the dependency's image/window
-conventions; its default peak normalization uses the same scale for both images.
+## Regions and alignment
 
-See [Scientific validation strategy](/guide/validation) for how to separate raw,
-aligned and magnitude-only results.
+The functions above take `(reconstruction, reference)`. The `HO_*` compatibility
+functions take **reference first**. No helper applies a mask internally.
+
+- **NRMSE.** Use the same Boolean mask for both images. Report whole-mask and
+  ROI results separately, with the region definition and voxel count. A
+  normalized error requires a nonzero reference norm on the selected support.
+- **Alignment.** Report the raw error first. If a global scale is justified,
+  fit it once over a specified region with `complex_alignment_scale` and pass the
+  same `scale` to `aligned_complex_nrmse` for each ROI. Refitting inside the
+  shifted ROI above would remove the entire local error. To reuse that
+  scale for magnitude metrics, multiply the reconstruction by it and keep
+  `align=false`.
+- **SSIM.** Retain the image grid. Boolean indexing flattens the ROI and loses
+  spatial neighbourhoods. Report the full image or a common rectangular crop,
+  including how much background it contains. Zeroing the background still
+  includes it in the SSIM windows. `magnitude_ssim` copies both magnitudes to
+  the CPU and uses the reference peak for both by default. Record
+  `align`, `normalize` and whether SSIM was computed by slice or by volume.
+
+To assess a low-rank approximation, reconstruct the same data with LowRank
+and Explicit while keeping the physical model and solver settings fixed. For claims about physical accuracy, state the
+[independent reference](/guide/validation#independence-of-the-reference).
 
 ## `complex_alignment_scale`
 

@@ -15,9 +15,16 @@ and keep solver vectors on the primary GPU. Read the
 - `:cached` retains the full complex phase matrix and applies it in sample blocks.
 - `:cached_full` retains the same full matrix and applies one complete GEMM per forward or adjoint; it also needs a full sample-by-coil workspace.
 
-Both full-cache modes initialize the matrix in blocks. For `ComplexF32`, the full matrix alone requires `8 * nSam * count(mask)` bytes per single-GPU problem. Include phase scratch, CSM, coil images, solver vectors, data, and library workspaces. A two-dimensional dataset does not necessarily fit.
+Both full-cache modes initialize the matrix in blocks. Let `N` be the
+number of samples after stacking readouts. For `ComplexF32`, the full
+matrix alone requires `8 * N * count(mask)` bytes on one GPU. Include
+phase scratch, CSM, coil images, solver vectors, data and library workspaces.
 
-For resident multi-GPU backends, each device stores all masked voxels and coils but only its contiguous sample range. Phase-cache feasibility must hold on each device. The resident implementation types are internal; use `HighOrderExplicitOp(...; implementation=:kernel, gpus=...)` for every backend.
+For resident multi-GPU backends, each worker stores all masked voxels and
+coils and evaluates a contiguous sample range. Each GPU needs at least one
+sample and enough memory for its own phase blocks. The first GPU also
+holds the solver vectors and complete reconstruction inputs. Legacy mode
+requires at least one masked voxel per GPU.
 
 ## Partial phase caching
 
@@ -34,10 +41,14 @@ The default zero recomputes every block. Cache initialization belongs in one-sho
 ## Matrix execution
 
 The resident matrix backends store $P_b$ as `(block_samples,nVox)`, with
-entries $\exp(+i2\pi\phi_{jv})$. With `phase_backend=:gemm`, a real GEMM
+entries $\exp(\mathrm{i}2\pi\Phi_i(\mathbf r_v,t_{ji}))$ for each sample
+$j$ of readout $i$ in the block and each masked voxel $v$. With
+`phase_backend=:gemm`, a real GEMM
 evaluates the prepared dynamic coefficient/basis product; the phase kernel
 adds `times * fieldmap` and evaluates the complex exponential. With
-`:kernel`, that kernel also evaluates the dynamic phase sum.
+`:kernel`, that kernel also evaluates the dynamic phase sum. The default
+`gemm_backend=:cublas` calls cuBLAS directly. Use `:auto` for Julia's
+`mul!` dispatch.
 
 For a normal application, `Z` contains the masked image multiplied by every
 CSM. `explicit_gpu_normal!` computes `Y = P_b * Z`, applies the already
@@ -54,7 +65,10 @@ described above.
 
 ## Returns and lifecycle
 
-A linear operator with `nSam * nCha` rows and `prod(grid.matrixSize)` columns. Resident input/output vectors must be `CuArray`s on `first(gpus)`; supply host model arrays at construction. Pass GPU data and weights to `recon_HOOp` to keep CG vectors on that device. The returned image is a CPU array.
+The operator has `N * nCha` rows and `prod(grid.matrixSize)` columns.
+Construct it with host model arrays. Resident input and output vectors
+must be `CuArray`s on `first(gpus)`. Pass GPU data and weights to
+`recon_HOOp` to keep CG vectors on that device. It returns a CPU image.
 
 Operators and derived normals share mutable workspaces and are not reentrant. Call `close(op)` after their final use. The reconstruction wrapper does not automatically close resident explicit operators.
 
@@ -68,7 +82,13 @@ D = abs2.(weights_gpu)
 N_same = normalOperator(op, D)                   # already squared WᴴW
 ```
 
-`explicit_gpu_normal` accepts one raw weight per sample or per sample and coil, and squares it once; `nothing` means unit weights. `normalOperator(op, D)` expects an already squared real nonnegative diagonal. `normalOperator(W ∘ op)` supplies that diagonal automatically. Regularization remains in the solver, outside these data normal operators.
+For resident backends, `explicit_gpu_normal` accepts one raw weight per
+sample or per sample and coil. It computes `abs2` once per weight.
+`nothing` means unit weights. `normalOperator(op, D)` expects the real
+nonnegative diagonal of $W^H W$. Each entry must remain finite when
+converted to the operator precision. For a `WeightingOp` named `W`,
+`normalOperator(W ∘ op)` supplies that diagonal automatically.
+Regularization remains in the solver.
 
 ## Complete resident example
 
@@ -99,8 +119,8 @@ end
 For reconstruction, pass GPU data and weights to
 [`recon_HOOp`](/reference/recon-hoop). The default legacy Float64 adjoint can
 exceed its fixed CUDA launch's register budget. The resident direct Float64
-cap does not apply to that legacy path. Derivative mode remains forward-only
-in the sense explained in the generated constructor reference.
+cap does not apply to that legacy path. See [Direct kernel](/guide/explicit-kernel#host-vector-execution)
+for the CPU fallback and adjoint limitation when using `kspha_dt`.
 
 
 ## Keyword defaults
@@ -116,7 +136,7 @@ These keywords are forwarded by `HighOrderExplicitOp` for this implementation.
 | `recon_terms` | `nothing` |
 | `k_nominal` | `kspha[2:4, :]` |
 | `kspha_dt` | `nothing` |
-| `nBlock` | `50` |
+| `nBlock` | `50` (legacy derivative forward only) |
 | `arrayType` | `CuArray` |
 | `gpus` | `[0]` |
 | `backend` | `:legacy` |
@@ -124,12 +144,9 @@ These keywords are forwarded by `HighOrderExplicitOp` for this implementation.
 | `phase_backend` | `:kernel` |
 | `gemm_backend` | `:cublas` |
 | `phase_cache_bytes` | `0` |
-| `forward_threads` | `256` |
-| `adjoint_threads` | `512` |
+| `forward_threads` | `256` (resident Direct kernel) |
+| `adjoint_threads` | `512` (resident Direct kernel, capped at 128 for Float64) |
 | `verbose` | `false` |
-
-
-
 
 ## Weighted normal API
 

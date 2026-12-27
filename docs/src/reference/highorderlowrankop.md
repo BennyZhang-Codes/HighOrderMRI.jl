@@ -10,16 +10,21 @@ stages and references.
 Readout index $i$ runs over `nDyn` encoding profiles of the **same image**.
 Input coefficients have shape `(nTerm,nSam,nDyn)`, and times have shape
 `(nSam,nDyn)`. The single-readout constructor also accepts a coefficient matrix
-and a time vector. The generated [API below](#api) gives the complete signatures,
+and a time vector. If supplied, `k_nominal` must have shape `(3,nSam,nDyn)`,
+including the singleton readout axis for one readout. The generated
+[API below](#api) gives the complete signatures,
 defaults and return layout.
 
 ::: info Algorithm selection
 Use `method=:per_readout`, `:incremental_shared`, or `:direct_shared`.
 Direct Shared selects `strategy=:per_readout` (default for that method) or
-`:global`; Global additionally requires `epsilon_H`. Construction settings
-are independent of execution and storage. The [Weighted CUR policy](/guide/weighted-cur)
+`:global`. Global requires `0 < epsilon_H < 1`. Select execution and
+storage separately within the [supported combinations](#choose-setup-and-reconstruction-execution-separately).
+The [Weighted CUR policy](/guide/weighted-cur)
 accepts Float32 physical inputs and supports `adaptive_options.fixed_rank`.
 `shared_rank_max` is a hard cap in either Weighted CUR rank mode.
+When omitted, the cap defaults to 128 for shared methods except Dual Region,
+which has no preset rank cap.
 Use the
 [method guide](/guide/low-rank) for the implementation pages.
 :::
@@ -119,13 +124,16 @@ uses every readout, `shared_fit_samples=nothing` keeps the original local
 temporal projection, and no new compression runs unless explicitly requested.
 Existing `global_basis_tol` calls keep the original unweighted path.
 
-For shared rSVD, use `shared_readout_count=64, shared_fit_samples=512` to
+For Incremental Shared, use `shared_readout_count=64, shared_fit_samples=512` to
 train a spatial basis on representative readouts and fit coefficients for
 every original time sample. The numbers are configurable experiment settings,
-not general accuracy recommendations. Readout selection uses a sampled
+not general accuracy recommendations. Set `shared_readout_count` only
+with `shared_fit_samples`. Choose between 1 and `nDyn` readouts and
+enough fitting voxels to cover the shared rank. Readout selection uses a sampled
 phase-geometry proxy; it is not a full-time coverage certificate. Supplying
 `shared_basis_report=Ref{Any}()` records selected readouts, training voxels,
-conditioning and phase checks, including a post-compression check.
+conditioning and phase checks for sampled construction. The report adds
+`compressed_phase_check` when you also request final compression.
 
 `global_basis_rank=18` selects a fixed final rank instead of
 `global_basis_tol`. With either selector, `global_basis_weights=D` uses real
@@ -135,7 +143,7 @@ The weights define the compression metric only. Reconstruction still receives
 its own original weights. This path uses blocked FP64 Grams and accounts for
 the actual spatial Gram. Its tail error concerns the existing factors, not the
 original phase matrix or reconstructed image. A fixed `global_basis_rank` is
-not an image-error target; inspect `compressed_phase_check` and complete
+not an image-error target. Inspect available phase checks and complete
 reconstruction metrics before choosing it. Direct Shared retains its
 own validation and rejects these post-compression options.
 
@@ -166,12 +174,13 @@ partition by themselves.
 
 `rsvd_distribution` controls factor construction. `normal_distribution` controls
 operator execution during iterative reconstruction; its default is `:single`.
-For rank execution it also selects the direct forward and adjoint paths.
+Rank execution and local coil storage also distribute standalone forward
+and adjoint products.
 
 | `normal_distribution` | Work and persistent storage |
 |:--|:--|
 | `:single` | CPU with `arrayType=Array`, or the primary GPU with `CuArray`. |
-| `:channel` | Coil groups. In the shared layout, every worker retains the full temporal and spatial factors; coil-map storage is partitioned. |
+| `:channel` | Coil groups. In the shared layout every worker retains all factors. The primary GPU keeps all coil maps unless you use [local coil storage](/guide/multi-gpu#local-coil-storage). |
 | `:rank` | Distribute shared factor columns. Keep the complete factors and coil maps in host RAM. |
 | `:readout` | Independent readout groups, requiring `method=:per_readout`; every worker retains all coil maps. |
 
@@ -268,7 +277,8 @@ selection and checks; batching does not remove a high-B0 audit warning.
 
 ### Experimental pruned FFT combination
 
-`normal_options=(;)` retains the batched Julia kernels and cuFFT. Optional native
+See [Accelerated NUFFT](/guide/accelerated-nufft) for the transform stages and build instructions.
+With `normal_method=:batched`, `normal_options=(;)` retains the Julia kernels and cuFFT. Optional native
 build sources and instructions are in `deps/pruned_fft/README.md`. Set the
 documented build environment variables and explicitly run
 `bash deps/pruned_fft/build.sh <output-directory>` from the package root.
@@ -305,8 +315,9 @@ With `normal_distribution=:rank` and `normal_method=:standard`, pass the same
 three resource settings (`fft`, `native_ptx`, `vkfft_library`) and omit
 `coefficient_cache_bytes`. Rebuild older PTX files to include both rank kernels.
 The default rank partition runs one coil at a time. Pruning requires a full ADC batch, a 3D Float32
-NonuniformFFTs 0.9.6 CUDA plan with half-support 3 and at least 13 oversampled
-points per axis. With the default partition, the first forward, adjoint or
+NonuniformFFTs 0.9.6 CUDA plan with half-support 3, 13–32766 oversampled
+points per axis and [32-bit grid and table offsets](/guide/accelerated-nufft#rank-workers).
+With the default partition, the first forward, adjoint or
 normal operation initializes the workers.
 
 The optional `normal_options.schedule` selects `:balanced` for disjoint rank
@@ -357,18 +368,20 @@ primary GPU. In both modes `op * x` returns a host vector. Use `mul!` for a
 preallocated GPU output. Supply raw weights and data on the primary GPU for
 CUDA reconstruction. With local coil storage or an explicit pruned rank
 schedule, [`recon_HOOp`](/reference/recon-hoop) also accepts a CPU data matrix
-and raw weight vector for CGNR with `NoNormalization()`. It returns a CPU image.
+and raw weight vector for CGNR with `NoNormalization()`. This CGNR path
+requires a zero start with an explicit rank schedule. It returns a CPU image.
 
 ## Release owned resources
 
 Use `try`/`finally` and `close(op)` after the final direct forward, adjoint or
-normal use. `recon_HOOp` releases the distributed backend by default; if
+normal use. `recon_HOOp` releases the owned backend by default, including
+batched `:single` execution. If
 `release_backend=false`, the caller retains that responsibility.
 
 The parent operator owns the workers. `release_highorder_normal_backend!(op)`
 releases that backend; `close(op)` also releases any source streaming or
 regeneration queue. Closing a derived normal view alone does not release the
-parent's workers. For distributed normal execution, release the existing backend before changing
+parent's workers. For distributed or batched execution, release the existing backend before changing
 normal weights and obtain a fresh normal view. Host factor masters remain referenced until
 the parent and other references are dropped. See
 [resource lifecycle](/reference/resources) before replacing a large operator.

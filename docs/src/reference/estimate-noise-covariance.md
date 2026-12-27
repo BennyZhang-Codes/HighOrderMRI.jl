@@ -1,6 +1,6 @@
 # `estimate_noise_covariance`
 
-Estimate receive-noise covariance before fitting compression. The noise sample
+Estimate receive-noise covariance before fitting compression. The receive-channel
 ordering, gains and receiver conditions must correspond to the acquired data.
 The [coil guide](/guide/coil-compression#receive-noise-whitening) explains the
 row-vector covariance convention and bandwidth correction.

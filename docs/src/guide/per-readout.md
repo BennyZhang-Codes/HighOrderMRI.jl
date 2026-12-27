@@ -1,3 +1,7 @@
+<script setup>
+import PerReadoutFigure from '../.vitepress/theme/PerReadoutFigure.vue'
+</script>
+
 # Per-readout LowRank
 
 Each readout retains its own local temporal and spatial factors. No shared
@@ -5,6 +9,19 @@ spatial compression or final shared recompression is performed. This is the
 per-readout singular-vector representation used as a MaxGIRF-style comparison;
 it does not imply reproduction of every component of the original MaxGIRF
 pipeline, hardware model or solver.
+
+## Method overview
+
+<PerReadoutFigure />
+
+**Figure 1. Independent factors for each readout.**
+For coil $c$, each row shows how one readout encodes the same coil image.
+Each of the $L$ spatial modes modulates that image before the NUFFT
+along the readout's own trajectory. The temporal modes weight the
+transformed signals before summation. The [Per-readout strategy of Direct Shared](/theory/joint-adaptive-low-rank#method-overview)
+also checks readouts individually, but it shares one basis across them.
+
+## Local rank
 
 ```julia
 op = HighOrderLowRankOp(grid, kspha, times;
@@ -24,9 +41,10 @@ count. Shared compression tolerances do not control this representation.
 |:--|:--|
 | `:gpu` | Original default; complete factors on the selected array backend, including CPU with `arrayType=Array`. |
 | `:cpu` | Full spatial bank in host RAM; bounded GPU slots stream ahead of use. |
-| `:regenerate` | Retain Q/Z and regenerate spatial factors into bounded GPU slots. |
+| `:regenerate` | Retain $Q_i$ and $Z_{i,L}^{\mathrm{svd}}$ and regenerate spatial factors into bounded GPU slots. |
 
-The latter two require CUDA. A CPU spatial bank requires approximately
+The latter two require CUDA. Regeneration also requires voxel-distributed
+kernel rSVD with Gram finalization. A CPU spatial bank requires approximately
 `sizeof(Complex{T}) * count(mask) * L_rank * nDyn` bytes, before the temporal
 factors and other arrays. Streaming bounds device storage but still retains
 that host bank. Regeneration avoids the full bank; the default host factor

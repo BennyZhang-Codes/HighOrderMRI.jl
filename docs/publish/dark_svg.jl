@@ -1,9 +1,10 @@
 const DARK_PALETTE = Dict(
-    "#000000" => "#e6e6eb", "#202020" => "#e6e6eb", "#545454" => "#b9bbc6", "#555555" => "#b9bbc6",
-    "#355fa0" => "#8fb8ff", "#167d78" => "#69d0bd", "#8a2436" => "#f19aab", "#a45e20" => "#e9b577",
-    "#ffffff" => "#23242b", "#f7f7f7" => "#24252c", "#eaf5f2" => "#193d38", "#deedec" => "#193d38",
-    "#f7f1eb" => "#3a2c22", "#909090" => "#777b89", "#bcbcbc" => "#4e515e", "#d7d7d7" => "#4e515e",
-    "#509d9a" => "#5fa89e", "#a2cbc9" => "#3d7970", "#b9d8d6" => "#3d7970",
+    "#000000" => "#deebf4", "#465f71" => "#afc4d4", "#68727b" => "#a3adb7", "#303c48" => "#cbd5de",
+    "#285ca6" => "#9ec6ff", "#b14f20" => "#f3ae75", "#ffffff" => "#0f1c27", "#f7f7f7" => "#182b39",
+    "#a4aab0" => "#65737d", "#d7d7d7" => "#2c4455",
+    # Tints of the spatial factor in the matrix schematic.
+    "#c57b58" => "#c19062", "#e0b9a6" => "#6a5646", "#e8cabc" => "#54473e",
+    "#f4e6e0" => "#2f302e", "#fcf2eb" => "#262b2f",
 )
 
 function recolor_svg(value)
@@ -23,8 +24,8 @@ function dark_svg(original)
     require(length(bounds) == 4, "Expected a four-component SVG viewBox")
     x, y, width, height = bounds
     themed = replace(original, r"(fill|stroke):([^;]+);" => recolor_svg)
-    background = "<rect x=\"$x\" y=\"$y\" width=\"$width\" height=\"$height\" fill=\"#1b1b1f\"/>"
-    themed = replace(themed, r"(<svg\b[^>]*)(>)" => s"\1 style=\"fill:#e6e6eb;\"\2"; count=1)
+    background = "<rect x=\"$x\" y=\"$y\" width=\"$width\" height=\"$height\" fill=\"#0f1c27\"/>"
+    themed = replace(themed, r"(<svg\b[^>]*)(>)" => s"\1 style=\"fill:#deebf4;\"\2"; count=1)
     themed = replace(themed, r"<svg\b[^>]*>" => tag -> tag * "\n" * background; count=1)
     EzXML.parsexml(themed)
     return themed

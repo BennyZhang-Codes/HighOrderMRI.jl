@@ -1,8 +1,23 @@
+<script setup>
+import CoilCompressionFigure from '../.vitepress/theme/CoilCompressionFigure.vue'
+</script>
+
 # Coil compression
 
 Coil compression is applied as an operator-independent preprocessing step. HighOrderMRI uses one right-side linear transform for both acquired data and coil-sensitivity maps so that the compressed data remain consistent with the same encoding model.
 
-The current implementation performs global SVD/PCA coil compression, optionally after receive-noise whitening. This corresponds to the global software/array-compression family described previously. [[12]](/references#ref-12 "Huang F, Vijayakumar S, Li Y, Hertel S, Duensing GR. A software channel compression technique for faster reconstruction with many channels. Magn Reson Imaging. 2008;26:133-141.") [[13]](/references#ref-13 "Buehrer M, Pruessmann KP, Boesiger P, Kozerke S. Array compression for MRI with large coil arrays. Magn Reson Med. 2007;57:1131-1139.") The implementation does not perform spatially varying geometric-decomposition coil compression (GCC).
+The current implementation performs global SVD/PCA coil compression, optionally after receive-noise whitening. This corresponds to the global software/array-compression family described previously. [[12]](/references#ref-12) [[13]](/references#ref-13) The implementation does not perform spatially varying geometric-decomposition coil compression (GCC).
+
+## Method overview
+
+<CoilCompressionFigure />
+
+**Figure 1. The same virtual coils in the data and sensitivity maps.**
+Each strip represents a coil. With noise whitening, $W_n$ accounts for
+the receive-noise covariance. Without it, $W_n=I$. The first $N_c$ right
+singular vectors determine the virtual coils. Apply the fitted transform
+along the coil axis of both arrays, even when the fit uses only a subset
+of the acquired data.
 
 ## Complete CPU example
 
@@ -42,7 +57,7 @@ noise_covariance = estimate_noise_covariance(
 )
 ```
 
-If the noise scan and MRI acquisition use different dwell times or effective receiver bandwidths, compute the corresponding scale factor with [`noise_prewhitening_scale_factor`](/reference/noise-prewhitening-scale):
+For matched dwell times and receiver bandwidths, set `prewhitening_scale=1`. Otherwise, compute the corresponding factor with [`noise_prewhitening_scale_factor`](/reference/noise-prewhitening-scale):
 
 ```julia
 prewhitening_scale = noise_prewhitening_scale_factor(
@@ -70,7 +85,22 @@ Use `data_cc` in `recon_HOOp` and `csm_cc` when constructing `HighOrderExplicitO
 
 ## Receive-noise whitening
 
-Let $D\in\mathbb C^{N_o\times N_c}$ denote the calibration observations and let $\Psi_{\mathrm{noise}}\in\mathbb C^{N_c\times N_c}$ denote the positive-definite receive-noise covariance estimated from a noise prescan. Receive-noise whitening accounts for correlated channel noise before the compression subspace is fitted. [[14]](/references#ref-14 "Kellman P, McVeigh ER. Image reconstruction in SNR units: A general method for SNR measurement. Magn Reson Med. 2005;54:1439-1447.")
+Let $N_{\mathrm{in}}$ count the original coils. Stack $M$ noise observations
+as rows of $Z\in\mathbb C^{M\times N_{\mathrm{in}}}$. By default,
+`estimate_noise_covariance` subtracts each column mean to get $Z_0$ and
+estimates the complex covariance as
+
+$$
+\Psi_{\mathrm{noise}}=\frac{Z_0^H Z_0}{M-1}.
+$$
+
+With `center=false`, the estimator assumes zero mean and uses $Z^H Z/M$.
+The conjugate acts on the first channel index because each observation
+is a row. Check this convention for externally supplied complex covariance
+matrices. Whitening requires positive definiteness. For centred data this
+requires at least $N_{\mathrm{in}}+1$ observations and full column rank of $Z_0$.
+
+Receive-noise whitening accounts for correlated channel noise before the compression subspace is fitted. [[14]](/references#ref-14)
 
 When the noise and acquisition sampling conditions differ, HighOrderMRI uses the dimensionless scale
 
@@ -117,43 +147,43 @@ The notation $W_n$ distinguishes receive-noise whitening from the reconstruction
 
 ## Global SVD compression
 
-The noise-whitened calibration matrix is factorized as
+Let $Y_{\mathrm{cal}}$ have one row per calibration observation and one
+column per input coil. The implementation factorizes the whitened matrix
+without subtracting a calibration mean,
 
 $$
-D W_n
+Y_{\mathrm{cal}} W_n
 =
 U\Sigma V^H.
 $$
 
-If $V_r$ contains the first $r$ right singular vectors, the combined whitening/compression transform is
+For $N_c$ virtual coils, let $V_{N_c}$ contain the first $N_c$ right
+singular vectors. The combined transform is
 
 $$
-C
-=
-W_nV_r.
+T_{\mathrm{cc}}=W_n V_{N_c}\in\mathbb C^{N_{\mathrm{in}}\times N_c}.
 $$
 
-The same transform is applied to measured data and coil-sensitivity maps:
+Apply this transform to measured data and coil-sensitivity maps,
 
 $$
-D_{\mathrm{cc}}
-=
-DC,
+Y_{\mathrm{cc}}=Y_{\mathrm{in}}T_{\mathrm{cc}},
 \qquad
-S_{\mathrm{cc}}
-=
-SC,
+C_{\mathrm{cc}}=C_{\mathrm{in}}T_{\mathrm{cc}},
 $$
 
-where $S$ denotes the coil-sensitivity maps reshaped with receive channels in columns. The compressed covariance then satisfies
+where $Y_{\mathrm{in}}$ and $C_{\mathrm{in}}$ have one row per ADC sample
+and voxel, respectively. Each virtual channel therefore has the same
+linear combination of physical coils in its data and sensitivity map.
+The compressed covariance satisfies
 
 $$
-C^H\Psi_{\mathrm{acq}}C
-=
-I.
+T_{\mathrm{cc}}^H\Psi_{\mathrm{acq}}T_{\mathrm{cc}}=I_{N_c}.
 $$
 
-For the stated calibration matrix, truncated SVD provides the minimum Frobenius-norm rank-$r$ approximation among global linear subspaces. [[5]](/references#ref-5 "Eckart C, Young G. The approximation of one matrix by another of lower rank. Psychometrika. 1936;1:211-218.") This result does not imply a general optimum for parallel-imaging g-factor, arbitrary k-space sampling, or spatially varying coil-compression models.
+Projecting $Y_{\mathrm{cal}}W_n$ onto the retained right singular subspace
+minimizes the Frobenius error among approximations of rank at most $N_c$
+to this **whitened calibration matrix**. [[5]](/references#ref-5) This result does not imply a general optimum for parallel-imaging g-factor, arbitrary k-space sampling, or spatially varying coil-compression models.
 
 ## Calibration-region fitting
 
@@ -165,6 +195,7 @@ coil_transform = fit_coil_compression(
     coil_dim=2,
     energy_threshold=0.99,
     noise_covariance,
+    prewhitening_scale_factor=prewhitening_scale,
 )
 
 data_cc = apply_coil_compression(
@@ -186,17 +217,22 @@ For controlled comparisons, the fitted transform should be held fixed across rec
 
 ## Absence of a noise prescan
 
-If `noise_covariance` is omitted, identity covariance is assumed and the procedure reduces to conventional global PCA/SVD compression. This case should not be described as noise-optimal when receive-channel noise is correlated.
+If `noise_covariance` is omitted, leave `prewhitening_scale_factor` at
+one. The procedure assumes identity covariance and reduces to conventional
+global PCA/SVD compression. This case should not be described as noise-optimal when receive-channel noise is correlated.
 
-`estimate_noise_covariance` expects noise-only data acquired with channel ordering and receiver gains compatible with the MRI acquisition. If the noise scan and MRI acquisition use different dwell times or effective receiver bandwidths, specify the corresponding `noise_prewhitening_scale_factor`. The covariance must be positive definite; otherwise additional noise observations or an explicitly defined covariance-regularization procedure are required.
+`estimate_noise_covariance` expects noise-only data acquired with channel ordering and receiver gains compatible with the MRI acquisition. If the noise scan and MRI acquisition use different dwell times or effective receiver bandwidths, use `noise_prewhitening_scale_factor` to calculate the `prewhitening_scale_factor` keyword value. The covariance must be positive definite; otherwise additional noise observations or an explicitly defined covariance-regularization procedure are required.
 
 Density compensation is unrelated to receive-noise covariance estimation and should not be applied before estimating the covariance.
 
 ## Relation to geometric-decomposition coil compression
 
-Geometric-decomposition coil compression (GCC) uses spatially varying, aligned compression matrices along a nonsubsampled Cartesian dimension and can retain coil sensitivity more efficiently than a single global transform in the acquisition geometries for which it was designed. [[15]](/references#ref-15 "Zhang T, Pauly JM, Vasanawala SS, Lustig M. Coil compression for accelerated imaging with Cartesian sampling. Magn Reson Med. 2013;69:571-582.")
+Geometric-decomposition coil compression (GCC) uses spatially varying, aligned compression matrices along a nonsubsampled Cartesian dimension and can retain coil sensitivity more efficiently than a single global transform in the acquisition geometries for which it was designed. [[15]](/references#ref-15)
 
-The current HighOrderMRI encoding operators instead accept a single right-side transform that can be applied consistently to arbitrary Cartesian or non-Cartesian acquired data and their coil-sensitivity maps. Accordingly, the implemented method should be described as **global SVD/PCA coil compression**, optionally preceded by receive-noise whitening, rather than as GCC. A GCC implementation would require a separate hybrid-space/operator treatment and independent validation.
+In HighOrderMRI, apply **global SVD/PCA coil compression** before operator
+construction. The operator receives the compressed sensitivity maps and
+`recon_HOOp` receives the compressed data. This works for Cartesian and
+non-Cartesian samples. A GCC implementation would require a separate hybrid-space/operator treatment and independent validation.
 
 ## Reporting
 

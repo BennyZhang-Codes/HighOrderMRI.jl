@@ -1,0 +1,17 @@
+rows \mathbf H[\class{time}{I},:]
+
+snapshots \mathbf X=\mathbf H[\class{time}{I},:]^{\mathsf H}\operatorname{diag}(\sqrt{w_k})
+
+parent \class{space}{\mathbf Q_0}\in\mathbb C^{N_v\times r_0}
+
+prefix \class{space}{\mathbf Q_R}=\class{space}{\mathbf Q_0}[:,1{:}R]
+
+perReadout \max_i\,\widehat e_i(R)\leq 0.9\,\epsilon_{\mathrm{ro}}
+
+rotation
+  \class{space}{\mathbf S_R}=\class{space}{\mathbf Q_0}\mathbf V_{q,R},\quad
+  \class{time}{\widehat{\mathbf q}_R}=\class{time}{\widehat{\mathbf q}_0}\mathbf V_{q,R}
+
+global \sqrt{\widehat e_H^2+4\,\mathrm{SE}}<\epsilon_H
+
+factors \mathbf H\approx\class{time}{\widehat{\mathbf q}}\class{space}{\mathbf S^{\mathsf H}}

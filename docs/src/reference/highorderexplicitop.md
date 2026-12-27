@@ -1,8 +1,8 @@
 # `HighOrderExplicitOp`
 
 `HighOrderExplicitOp` is the Explicit family type and constructor.
-`implementation=:array` selects Array evaluation; `implementation=:kernel`
-selects CUDA direct kernels or GEMM and phase-reuse. Concrete implementation
+`implementation=:array` selects Array evaluation. `implementation=:kernel`
+selects CUDA acceleration with Direct kernel or GEMM and phase-reuse. Concrete implementation
 types are internal. See the [implementation guide](/guide/explicit),
 [Array options](/reference/explicit-array) and [CUDA options](/reference/explicit-cuda).
 

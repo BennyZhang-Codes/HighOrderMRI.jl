@@ -1,6 +1,9 @@
 # Resource lifecycle
 
-Resident explicit operators own CUDA workspaces and optional phase caches; CUDA low-rank operators can own a persistent channel-, readout-, or rank-distributed execution backend, or an optional batched single-GPU backend. Release these resources explicitly when the operator is no longer required outside `recon_HOOp`.
+Resident Explicit operators own CUDA workspaces and optional phase caches.
+CUDA LowRank operators can own channel, readout or rank workers, or a
+batched single-GPU backend. Call `close(op)` after the last use of the
+operator and its derived normals.
 
 ## `close`
 
@@ -11,8 +14,9 @@ close(op)
 For resident `HighOrderExplicitOp`, `close` synchronizes and releases its workspaces, phase caches, and multi-GPU workers. Derived normals share those resources and must no longer be used. Call it explicitly after `recon_HOOp`.
 
 Array execution and the host-vector CUDA backend have no persistent worker
-backend to shut down. Array `close` is a no-op. Their captured model arrays
-remain referenced until the operator and any derived views are dropped.
+backend to shut down. For both, `close` is a no-op. Their captured model
+arrays and any legacy CUDA workspaces remain referenced until the operator
+and any derived views are dropped.
 
 For `HighOrderLowRankOp`, this releases the owned execution backend and
 the source operator's streaming/regeneration queue when present. Stored

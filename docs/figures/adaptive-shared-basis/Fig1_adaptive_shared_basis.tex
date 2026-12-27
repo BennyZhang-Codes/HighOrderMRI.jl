@@ -20,26 +20,25 @@
 \renewcommand{\familydefault}{\sfdefault}
 \usepackage{amsmath,amssymb,bm,tikz,graphicx}
 \usetikzlibrary{arrows.meta,calc,shapes.geometric,fit,backgrounds,decorations.pathreplacing}
-\definecolor{ink}{HTML}{202020}
-\definecolor{muted}{HTML}{545454}
-\definecolor{linegray}{HTML}{909090}
+\definecolor{ink}{HTML}{000000}
+\definecolor{muted}{HTML}{465F71}
+\definecolor{linegray}{HTML}{68727B}
 \definecolor{lightgray}{HTML}{D7D7D7}
 \definecolor{frame}{HTML}{CAD4DD}
 \definecolor{wash}{HTML}{F3F6F8}
-\definecolor{red}{HTML}{8A2436}
-\definecolor{timeblue}{HTML}{355FA0}
+\definecolor{temporal}{HTML}{285CA6}
 \definecolor{timewash}{HTML}{EDF2FA}
-\definecolor{spacegreen}{HTML}{167D78}
-\definecolor{spacewash}{HTML}{EAF5F2}
-\definecolor{residual}{HTML}{A45E20}
-\definecolor{flowgray}{HTML}{555555}
+\definecolor{spatial}{HTML}{B14F20}
+\definecolor{spacewash}{HTML}{FCF2EB}
+\definecolor{residual}{HTML}{303C48}
+\definecolor{flowgray}{HTML}{68727B}
 \definecolor{notationwash}{HTML}{F7F7F7}
 \newcommand{\mat}[1]{\mathbf{#1}}
 \newcommand{\coef}{{\color{ink}\overline{\mat C}}_i}
-\newcommand{\vlocal}{{\color{spacegreen}\widetilde{\mat V}}_{\color{spacegreen}i}}
-\newcommand{\sharedbasis}{{\color{spacegreen}\mathbf S}}
-\newcommand{\temporalmode}{{\color{timeblue}\mathbf q}_{\color{timeblue}r}}
-\newcommand{\spatialmode}{{\color{spacegreen}\mathbf s}_{\color{spacegreen}r}}
+\newcommand{\vlocal}{{\color{spatial}\widetilde{\mat V}}_{\color{spatial}i}}
+\newcommand{\sharedbasis}{{\color{spatial}\mathbf S}}
+\newcommand{\temporalmode}{{\color{temporal}\mathbf q}_{\color{temporal}r}}
+\newcommand{\spatialmode}{{\color{spatial}\mathbf s}_{\color{spatial}r}}
 \newcommand{\ro}{N_{\mathrm{ro}}}
 \newcommand{\diag}{\operatorname{diag}}
 \newcommand{\smalltext}{\fontsize{14.5}{17.5}\selectfont}
@@ -69,7 +68,7 @@
  \hspace{4mm}+\hspace{4mm}\phasebrace{\textstyle\sum_{\ell\in\mathcal H}k_{\ell,i}(t)b_\ell(\mat r)}{Higher-order fields}
  \Bigr]\Bigr\}\,\mathrm d\mat r+\epsilon_{i,c}(t)$}
 \sbox{\compressionbox}{\begingroup
- \definecolor{ink}{HTML}{202020}\definecolor{muted}{HTML}{545454}
+ \definecolor{ink}{HTML}{000000}\definecolor{muted}{HTML}{465F71}
  % Compensate the .52 uniform panel scale to retain the common physical arrow style.
  \renewcommand{\FlowLineWidth}{1.25pt}
  \renewcommand{\FlowTipLength}{3.076923mm}
@@ -79,9 +78,9 @@
 \sbox{\sharedoperatorbox}{\fontsize{7.5}{9}\selectfont$\textstyle
  \mat A_c\approx\sum_{r=1}^{R}\diag(\temporalmode)\,\mathcal F\,\diag(\spatialmode^*)\,\mat C_c$}
 \sbox{\temporalweightsbox}{\fontsize{8}{9.6}\selectfont$\displaystyle
- {\color{timeblue}\widehat{\mat q}_i}={\color{timeblue}\mat U_{i,L}}\coef^{\mathsf H}$}
+ {\color{temporal}\widehat{\mat q}_i}={\color{temporal}\mat U_{i,L}}\coef^{\mathsf H}$}
 \sbox{\localfactorbox}{\fontsize{8}{9.6}\selectfont$\textstyle
- \mat H_i\approx{\color{timeblue}\mat U_{i,L}}{\color{spacegreen}\vlocal^{\mathsf H}}$}
+ \mat H_i\approx{\color{temporal}\mat U_{i,L}}{\color{spatial}\vlocal^{\mathsf H}}$}
 \typeout{FIG1-LOCAL-FACTOR-WIDTH: \the\wd\localfactorbox}
 \typeout{FIG1-SHARED-OPERATOR-WIDTH: \the\wd\sharedoperatorbox}
 \typeout{FIG1-TEMPORAL-WEIGHTS-WIDTH: \the\wd\temporalweightsbox}
@@ -98,7 +97,7 @@
  math/.style={inner sep=0pt,align=center},
  note/.style={small,text=muted,align=center},
  box/.style={draw=linegray,line width=.55pt,fill=white,align=center,inner sep=1.3mm},
- flow/.style={figflow,draw=ink}]
+ flow/.style={figflow,draw=flowgray}]
 % (a) Physical origin; D0 and F are kept separate from the residual field H.
 \ifnum\FigOneView<2
  \node[head] at (.30,.35) {(a) Signal model with static and dynamic fields};
@@ -139,23 +138,23 @@
    \node[math,anchor=base west,font=\fontsize{8}{9.6}\selectfont]
      (localspatial) at (.35,1.08) {$\vlocal^{\mathsf H}$};
    \node[math,anchor=base east,font=\fontsize{8}{9.6}\selectfont]
-     at (localspatial.base west) {$\mat H_i\approx{\color{timeblue}\mat U_{i,L}}$};
-   \draw[flow,draw=spacegreen] (localspatial.south) -- ($(localspatial.south)+(0,.27)$);
-   \node[math,font=\bfseries\fontsize{7.5}{9}\selectfont,text=red] at (0,1.70)
+     at (localspatial.base west) {$\mat H_i\approx{\color{temporal}\mat U_{i,L}}$};
+   \draw[flow,draw=spatial] (localspatial.south) -- ($(localspatial.south)+(0,.27)$);
+   \node[math,font=\bfseries\fontsize{7.5}{9}\selectfont,text=ink] at (0,1.70)
      {Adaptive spatial-basis sharing};
    \begin{scope}[shift={(0,1.56)}]
    % Corresponding Nv, R, L dimensions retain the same displayed lengths.
    \foreach \xx/\yy in {-1.51/.40,-1.61/.45,-1.71/.50}{
-     \path[draw=spacegreen!75,line width=.45pt,fill=spacewash] (\xx,\yy) rectangle ++(.44,.72);
-     \draw[spacegreen!30,line width=.25pt] (\xx+.22,\yy) -- ++(0,.72);
+     \path[draw=spatial!75,line width=.45pt,fill=spacewash] (\xx,\yy) rectangle ++(.44,.72);
+     \draw[spatial!30,line width=.25pt] (\xx+.22,\yy) -- ++(0,.72);
    }
-   \node[small,text=spacegreen,fill=spacewash,inner sep=.20mm] at (-1.49,.86) {$\vlocal$};
+   \node[small,text=spatial,fill=spacewash,inner sep=.20mm] at (-1.49,.86) {$\vlocal$};
    \node[minimum width=.64cm,minimum height=.82cm,inner sep=0pt,outer sep=0pt] (localstack) at (-1.39,.81) {};
-   \path[draw=spacegreen,line width=.65pt,fill=spacegreen!14!white] (-.235,.50) rectangle ++(.58,.72);
+   \path[draw=spatial,line width=.65pt,fill=spatial!14!white] (-.235,.50) rectangle ++(.58,.72);
    \foreach \dx in {.19333,.38667}
-     \draw[spacegreen!40,line width=.25pt] (-.235+\dx,.50) -- ++(0,.72);
+     \draw[spatial!40,line width=.25pt] (-.235+\dx,.50) -- ++(0,.72);
    \node[minimum width=.58cm,minimum height=.72cm,inner sep=0pt,outer sep=0pt] (sharedmatrix) at (.055,.86) {};
-   \node[small,text=spacegreen,fill=spacegreen!14!white,inner sep=.20mm] at (.055,.86) {$\sharedbasis$};
+   \node[small,text=spatial,fill=spatial!14!white,inner sep=.20mm] at (.055,.86) {$\sharedbasis$};
    \draw[flow] ($(localstack.east |- sharedmatrix.west)+(.06,0)$) -- ($(sharedmatrix.west)+(-.06,0)$);
    \node[math,text=muted] at (.78,.86) {$\times$};
    \foreach \xx/\yy in {1.29/.40,1.19/.45,1.09/.50}{
@@ -166,11 +165,11 @@
    }
    \node[small,fill=white,inner sep=.20mm] at (1.31,.79) {$\coef$};
    \node[math] at (-1.49,1.57)
-     {$\underset{\text{\fontsize{7.5}{9}\selectfont$N_v\!\times\! L$}}{{\color{spacegreen}\vlocal}}$};
+     {$\underset{\text{\fontsize{7.5}{9}\selectfont$N_v\!\times\! L$}}{{\color{spatial}\vlocal}}$};
    \node[math] at (-.72,1.57)
      {$\underset{\phantom{\text{\fontsize{7.5}{9}\selectfont$N_v\!\times\! L$}}}{\vphantom{\vlocal}\approx}$};
    \node[math] at (.055,1.57)
-     {$\underset{\text{\fontsize{7.5}{9}\selectfont$N_v\!\times\! R$}}{\vphantom{\vlocal}{\color{spacegreen}\sharedbasis}}$};
+     {$\underset{\text{\fontsize{7.5}{9}\selectfont$N_v\!\times\! R$}}{\vphantom{\vlocal}{\color{spatial}\sharedbasis}}$};
    \node[math] at (.78,1.57)
      {$\underset{\phantom{\text{\fontsize{7.5}{9}\selectfont$N_v\!\times\! L$}}}{\vphantom{\vlocal}\times}$};
    \node[math] at (1.31,1.57)
@@ -183,7 +182,7 @@
  \node[math,font=\bfseries\fontsize{7.5}{9}\selectfont] at ($(weights.north)+(0,.22)$) {Readout-specific temporal factors};
  \node[math] at ($(weights.north)+(0,.70)$) {\usebox{\temporalweightsbox}};
  \node[note] at ($(weights.north)+(0,1.20)$) {Apply zeroth-order phase};
- \node[note] at ($(weights.north)+(0,1.54)$) {Concatenate readouts $\rightarrow{\color{timeblue}\mat q}$};
+ \node[note] at ($(weights.north)+(0,1.54)$) {Concatenate readouts $\rightarrow{\color{temporal}\mat q}$};
  \draw[flow] (compression.south) -- (weights.north);
  \node[box,anchor=north,minimum width=4.80cm,minimum height=2.25cm,inner sep=0pt]
    (encoding) at ($(weights.south)+(0,\OverviewGap)$) {};
@@ -191,7 +190,7 @@
  \node[math] at ($(encoding.north)+(0,.72)$) {\usebox{\sharedoperatorbox}};
  \node[note] at ($(encoding.north)+(0,1.40)$) {$\temporalmode,\spatialmode$: temporal and spatial factors\\of shared mode $r$};
  \node[note] (nufftcalls) at ($(encoding.north)+(0,2.00)$)
-   {NUFFT calls per coil: $\ro L\rightarrow{\color{spacegreen}R}$};
+   {NUFFT calls per coil: $\ro L\rightarrow{\color{spatial}R}$};
  \draw[flow] (weights.south) -- (encoding.north);
  \node[box,anchor=north,minimum width=2.85cm,minimum height=.55cm,inner sep=0pt,
    font=\bfseries\fontsize{7.5}{9}\selectfont]
@@ -209,10 +208,10 @@
 \fi\fi
 % A grouping brace, with no arrowhead, identifies the entire module detailed in (c).
 \ifnum\FigOneView=0
- \draw[draw=red,line width=.45pt,decorate,
+ \draw[draw=flowgray,line width=.45pt,decorate,
    decoration={brace,amplitude=1.1mm}]
    ($(compression.north east)+(.06,0)$) -- ($(compression.south east)+(.06,0)$);
- \node[small,text=red,align=center,anchor=west] (detailnote)
+ \node[small,text=ink,align=center,anchor=west] (detailnote)
    at ($(compression.east)+(.38,0)$) {Zoom-in\\(c)};
 \fi
 % (c) Complete nested-loop algorithm; weighted spatial-factor definition is in the caption.

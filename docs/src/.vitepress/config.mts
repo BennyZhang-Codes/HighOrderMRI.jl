@@ -1,13 +1,37 @@
 import { defineConfig } from 'vitepress'
 import { existsSync, readFileSync } from 'node:fs'
-import { mermaidPlugin } from './plugins/vitepress-mermaid/index'
+import { mermaidPlugin } from './plugins/vitepress-mermaid/index.ts'
+import { svgMath } from './plugins/svgMath.ts'
 
+const icon = 'data:image/svg+xml,' + encodeURIComponent(
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36">' +
+  '<rect width="36" height="36" rx="10" fill="#0c3447"/>' +
+  '<path d="M18 18c0-2.5 4.4-2.5 4.4.7 0 5.6-9.4 5.8-9.4-1 0-8.7 14.1-8.7 14.1 1 0 12-19.1 12.4-19.1-1C8 6 22 2.7 29 11" stroke="#78ecda" fill="none" stroke-linecap="round" stroke-width="2.1"/>' +
+  '<circle cx="18" cy="18" r="1.7" fill="white"/></svg>',
+)
 const siteUrl = 'https://bennyzhang-codes.github.io/HighOrderMRI.jl'
 const docsVersion = process.env.DOCS_VERSION || 'dev'
 const docsBase = process.env.DOCS_BASE || '/HighOrderMRI.jl/dev/'
 const editRef = 'main'
 const unifiedOperators = existsSync(new URL('../reference/highorderexplicitop.md', import.meta.url))
 const jointPages = existsSync(new URL('../theory/joint-adaptive-low-rank.md', import.meta.url))
+const coordinates = existsSync(new URL('../theory/coordinate-systems.md', import.meta.url))
+const accelerated = existsSync(new URL('../guide/accelerated-nufft.md', import.meta.url))
+const modelItems = [
+  { text: 'Symbols & notation', link: '/theory/symbols' },
+  { text: 'Encoding model', link: '/theory/encoding-model' },
+  ...(coordinates ? [{ text: 'Coordinates & phase', link: '/theory/coordinate-systems' }] : []),
+]
+const preparationItems = [
+  { text: 'Fields & synchronization', link: '/guide/field-preprocessing' },
+  { text: 'Coil compression & whitening', link: '/guide/coil-compression' },
+  { text: 'Sampling density', link: '/reference/sampling-density' },
+]
+const executionItems = [
+  { text: 'Multi-GPU execution', link: '/guide/multi-gpu' },
+  ...(accelerated ? [{ text: 'Accelerated NUFFT', link: '/guide/accelerated-nufft' }] : []),
+  { text: 'Memory & performance', link: '/guide/performance' },
+]
 const lowRankItems = [
   { text: unifiedOperators ? 'LowRank model & Incremental Shared' : 'Shared low-rank', link: '/theory/low-rank' },
   ...(jointPages ? [{ text: unifiedOperators ? 'Direct Shared theory' : 'Joint adaptive low-rank', link: '/theory/joint-adaptive-low-rank' }] : []),
@@ -32,14 +56,21 @@ const explicitItems = [
   { text: 'GEMM and phase-reuse', link: '/guide/explicit-gemm' },
 ]
 const lowRankGuideItems = [
-  { text: 'Overview & method selection', link: '/guide/low-rank' },
-  { text: 'Per-readout', link: '/guide/per-readout' },
+  { text: 'Method selection', link: '/guide/low-rank' },
+  { text: 'Per-readout method', link: '/guide/per-readout' },
   { text: 'Incremental Shared', link: '/guide/incremental-shared' },
   { text: 'Direct Shared', link: '/guide/direct-shared' },
-  { text: 'Direct Shared: Per-readout', link: '/guide/direct-shared-per-readout' },
-  { text: 'Direct Shared: Global', link: '/guide/direct-shared-global' },
-  ...(existsSync(new URL('../guide/weighted-cur.md', import.meta.url)) ? [{ text: 'Weighted CUR', link: '/guide/weighted-cur' }] : []),
+  { text: 'Direct Shared · Per-readout', link: '/guide/direct-shared-per-readout' },
+  { text: 'Direct Shared · Global', link: '/guide/direct-shared-global' },
+  ...(existsSync(new URL('../guide/weighted-cur.md', import.meta.url)) ? [{ text: 'Weighted CUR policy', link: '/guide/weighted-cur' }] : []),
 ]
+// Keep hover text in sync with the numbered bibliography, including on archived pages.
+const bibliography = new URL('../references.md', import.meta.url)
+const citations = new Map<string, string>()
+if (existsSync(bibliography)) {
+  const entries = readFileSync(bibliography, 'utf8').matchAll(/<li id="(ref-\d+)">(.*?)<a /g)
+  for (const [, id, text] of entries) citations.set(id, text.replace(/<[^>]+>/g, '').trim().replace(/;$/, '.'))
+}
 const apiMeta = JSON.parse(readFileSync(new URL('../../.generated/api/build-meta.json', import.meta.url), 'utf8'))
 const candidatePreview = apiMeta.preview === true
 const codeLabel = apiMeta.codeRef.slice(0, 7)
@@ -53,11 +84,14 @@ export default defineConfig({
   base: docsBase,
   cleanUrls: true,
   outDir: '../.pages/dev',
-  vite: { define: { __DOCS_CANDIDATE__: JSON.stringify(candidatePreview), __DOCS_CODE_LABEL__: JSON.stringify(codeLabel) } },
+  vite: {
+    plugins: [svgMath],
+    define: { __DOCS_CANDIDATE__: JSON.stringify(candidatePreview), __DOCS_CODE_LABEL__: JSON.stringify(apiMeta.actualHead?.slice(0, 7) || codeLabel) },
+  },
   lastUpdated: !candidatePreview,
   head: [
-    ['meta', { name: 'theme-color', content: '#6366f1' }],
-    ['link', { rel: 'icon', href: 'data:,' }],
+    ['meta', { name: 'theme-color', content: '#0c3447' }],
+    ['link', { rel: 'icon', href: icon }],
   ],
   markdown: {
     math: true,
@@ -67,6 +101,9 @@ export default defineConfig({
       md.renderer.rules.link_open = (tokens, index, options, env, self) => {
         const token = tokens[index]
         const href = token.attrGet('href') || ''
+        const ref = href.match(/\/references(?:\.md)?#(ref-\d+)$/)
+        const title = ref && citations.get(ref[1])
+        if (title) token.attrSet('title', title)
         const match = href.match(/^(https:\/\/github\.com\/BennyZhang-Codes\/HighOrderMRI\.jl\/(?:blob|tree)\/)(main|dev_jinyuan|docs|[0-9a-f]{40})(\/(?:src|MRIGeometry|scripts)\/.*)$/)
         if (match) {
           let suffix = match[3]
@@ -79,34 +116,34 @@ export default defineConfig({
   },
   themeConfig: {
     siteTitle: 'HighOrderMRI.jl',
+    logo: { src: icon, alt: '' },
     nav: [
       {
         text: 'Guide',
         items: [
           { text: 'Getting started', link: '/getting-started' },
-          { text: 'Architecture', link: '/concepts-overview' },
+          { text: 'Reconstruction overview', link: '/concepts-overview' },
+          { text: 'Reconstruction workflow', link: '/guide/reconstruction' },
+          ...preparationItems,
+          { text: 'Troubleshooting', link: '/guide/troubleshooting' },
         ],
       },
       {
         text: 'Theory',
         items: [
-          { text: 'Symbols & notation', link: '/theory/symbols' },
-          { text: 'Expanded encoding model', link: '/theory/encoding-model' },
+          ...modelItems,
           ...lowRankItems,
         ],
       },
       {
-        text: 'Reconstruction',
+        text: 'Methods',
         items: [
           { text: 'Encoding operators', link: '/guide/operators' },
           ...(unifiedOperators ? [
             { text: 'Explicit implementations', link: '/guide/explicit' },
             { text: 'LowRank methods', link: '/guide/low-rank' },
           ] : []),
-          { text: 'Field preprocessing', link: '/guide/field-preprocessing' },
-          { text: 'Coil compression', link: '/guide/coil-compression' },
-          { text: 'Reconstruction workflow', link: '/guide/reconstruction' },
-          { text: 'Multi-GPU execution', link: '/guide/multi-gpu' },
+          ...executionItems,
         ],
       },
       {
@@ -114,7 +151,6 @@ export default defineConfig({
         items: [
           { text: 'Scientific validation', link: '/guide/validation' },
           { text: 'Reconstruction conventions', link: '/guide/reconstruction-protocol' },
-          { text: 'Performance & benchmarking', link: '/guide/performance' },
         ],
       },
       {
@@ -127,12 +163,6 @@ export default defineConfig({
           { text: 'Field & synchronization', link: '/reference/girf-model' },
           { text: 'Metrics & utilities', link: '/reference/image-metrics' },
           { text: 'Literature references', link: '/references' },
-        ],
-      },
-      {
-        text: 'Support',
-        items: [
-          { text: 'Troubleshooting', link: '/guide/troubleshooting' },
           { text: 'GitHub repository', link: 'https://github.com/BennyZhang-Codes/HighOrderMRI.jl' },
         ],
       },
@@ -143,20 +173,14 @@ export default defineConfig({
     ],
     sidebar: [
       {
-        text: 'Getting Started',
+        text: 'Getting started',
         items: [
-          { text: 'Overview', link: '/getting-started' },
-          { text: 'Architecture', link: '/concepts-overview' },
+          { text: 'First reconstruction', link: '/getting-started' },
+          { text: 'Reconstruction overview', link: '/concepts-overview' },
         ],
       },
-      {
-        text: 'Theory',
-        items: [
-          { text: 'Symbols & notation', link: '/theory/symbols' },
-          { text: 'Expanded encoding model', link: '/theory/encoding-model' },
-          ...lowRankItems,
-        ],
-      },
+      { text: 'MRI signal model', items: modelItems },
+      { text: 'Data preparation', items: preparationItems },
       {
         text: 'Reconstruction',
         items: [
@@ -165,18 +189,16 @@ export default defineConfig({
             { text: 'Explicit', collapsed: true, items: explicitItems },
             { text: 'LowRank', collapsed: true, items: lowRankGuideItems },
           ] : []),
-          { text: 'Field preprocessing', link: '/guide/field-preprocessing' },
-          { text: 'Coil compression', link: '/guide/coil-compression' },
           { text: 'Reconstruction workflow', link: '/guide/reconstruction' },
-          { text: 'Multi-GPU execution', link: '/guide/multi-gpu' },
         ],
       },
+      { text: 'LowRank theory', items: lowRankItems },
+      { text: 'Execution', items: executionItems },
       {
-        text: 'Validation & Performance',
+        text: 'Validation',
         items: [
           { text: 'Scientific validation', link: '/guide/validation' },
           { text: 'Reconstruction conventions', link: '/guide/reconstruction-protocol' },
-          { text: 'Performance & benchmarking', link: '/guide/performance' },
         ],
       },
       {
@@ -195,7 +217,6 @@ export default defineConfig({
             collapsed: true,
             items: [
               { text: 'recon_HOOp', link: '/reference/recon-hoop' },
-              { text: 'samplingDensity', link: '/reference/sampling-density' },
               { text: 'CoilCombineSOS', link: '/reference/coil-combine-sos' },
             ],
           },
