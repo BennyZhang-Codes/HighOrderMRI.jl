@@ -26,11 +26,14 @@ backprojection = reshape(adjoint(op) * y, grid.matrixSize)
 ## Current boundaries
 
 When `kspha_dt` is supplied, only the forward action becomes a derivative
-product. Its adjoint remains the ordinary encoding adjoint; do not use this
-configuration in an adjoint-based solve or a normal product. The CUDA array
-helpers can downcast Float64 input vectors internally; use the CPU path for
-an independently checked Float64 reference. These limitations are not changed
-by the documentation migration.
+product. Supply `kspha_dt` with the same shape and precision as `kspha`.
+The adjoint remains the ordinary encoding adjoint and both actions ignore
+`concomitant`. Avoid adjoint-based solves and normal products in this mode.
+The CUDA array helpers can downcast Float64 input vectors internally.
+Use the CPU path for an independently checked Float64 reference.
+
+For the [Array block layout](/guide/explicit-array), `nBlock` must be
+positive. Any remainder forms a separate final block.
 
 ## Keyword defaults
 

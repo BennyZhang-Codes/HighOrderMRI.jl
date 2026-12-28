@@ -1,28 +1,39 @@
+<script setup>
+import DirectSharedFigure from '../.vitepress/theme/DirectSharedFigure.vue'
+</script>
+
 # Direct Shared {#joint-adaptive-low-rank}
 
-Both Direct Shared strategies build a common spatial parent from phase
-snapshots and recover temporal coefficients by sampled least squares.
-The [Per-readout strategy](#per-readout-strategy) checks snapshot prefixes
-on each readout. Global rotates the all-time coefficients and checks their
-error over the stacked phase matrix.
+Direct Shared constructs one spatial factor for all readouts without a
+local rSVD. This page derives two snapshot constructions. Both select
+representative phase rows, form a common spatial parent and use a
+double-precision QR factorization for sampled least squares.
 
-Direct Shared (Global strategy) constructs a common spatial parent directly from
-representative phase snapshots across readouts, fits all actual time rows,
-and recompresses the completed coefficients. A user-supplied global H tolerance
-then drives empirical rank selection and bounded resource expansion. This is
-distinct from [Incremental Shared](/theory/low-rank), which first constructs and
-incrementally merges local readout factors.
+- The [Per-readout strategy](#per-readout-strategy) tests prefixes of the
+  parent on every readout and audits the completed factors. This is the
+  default for `method=:direct_shared`.
+- The default [Global policy](#rank-selection-and-final-audit) fits all ADC
+  rows, rotates the temporal coefficients and evaluates the residual over
+  sampled row–voxel pairs. Select `strategy=:global` with `epsilon_H`.
 
-Select `method=:direct_shared, strategy=:global` with `epsilon_H` in
-`HighOrderLowRankOp`. The default LowRank construction is Incremental Shared.
-Direct Shared's `strategy=:per_readout` uses sampled per-readout acceptance.
+Here “Global” refers to `policy=nothing`. The other Global policies have
+different fits and acceptance tests. [Dual Region](/guide/direct-shared-global#dual-region-policy)
+uses weighted phase dictionaries and two reserved panels.
+[Weighted CUR](/theory/weighted-cur) starts from a weighted intersection
+of selected rows and columns. Both check the mask and an ROI separately.
 
-Both Direct Shared strategies share residual feature preparation, representative snapshot
-selection, snapshot-space construction, fitting-point selection and the
-Float64 QR coefficient map. Their fitting pools, rank ordering and acceptance
-policies differ: Per-readout tests snapshot prefixes and audits the selected
-factors; Global rotates full-time parent coefficients and uses paired global
-residual checks with bounded resource expansion.
+## Method overview
+
+<DirectSharedFigure />
+
+**Figure 1. Rank selection from a shared snapshot basis.** Proper orthogonal
+decomposition (POD) gives $Q_0$, the leading left singular vectors of the
+weighted snapshot matrix $X$. Per-readout tests
+the first $R$ columns in snapshot order, reserving 10% of
+$\epsilon_{\mathrm{ro}}$ (`shared_basis_tol`) for the final check.
+Global rotates the basis using the right singular vectors $V_{q,R}$ of the
+fitted temporal coefficients. Both sets of sampled pairs enter rank selection.
+Here SE is the estimated standard error of the mean squared residual.
 
 The internal factor-level control `HighOrderMRI.joint_fixed_spatial_basis`
 supports `ordering=:snapshot` and `:coefficient`. The former fixes a snapshot
@@ -39,10 +50,10 @@ The public operator selects these strategies with `method=:direct_shared` and
 Projection identities, least-squares stability and SVD recompression have
 conditional mathematical guarantees derived below. The current snapshot
 policy, resource expansions and `sqrt(mean(loss)+4SE)` acceptance rule are
-empirical strategies. A successful construction reports an empirical pass,
-with `certification_status=:not_requested`; it is not a full-matrix or
-probabilistic certificate, a globally minimal-rank result, or an image-error
-guarantee.
+empirical strategies. The default Global policy reports an empirical pass with
+`certification_status=:not_requested`. The Per-readout strategy reports
+`passed=true`. Neither result certifies full-matrix accuracy, a probability
+bound, globally minimal rank or image error.
 :::
 
 ## Common target and phase contract
@@ -53,30 +64,32 @@ and stack all $H_i$ into $H\in\mathbb C^{N\times N_v}$, with samples varying
 fastest within each readout. For stacked time index $u$,
 
 $$
-H_{uv}=\exp(\mathrm{i}2\pi\boldsymbol\alpha_u^T\boldsymbol\beta_v),
-\qquad
-\boldsymbol\alpha_u=(t_u,k_{1u}^{\mathrm{res}},\ldots)^T,
-\quad
-\boldsymbol\beta_v=(\Delta f_{0,v},b_{1v}^{\mathrm{res}},\ldots)^T.
+\begin{aligned}
+\boldsymbol\alpha_u &= (t_u,k_{1u}^{\mathrm{res}},\ldots)^T,\\
+\boldsymbol\beta_v &= (\Delta f_{0,v},b_{1v}^{\mathrm{res}},\ldots)^T,\\
+H_{uv} &= \exp(\mathrm{i}2\pi\boldsymbol\alpha_u^T\boldsymbol\beta_v).
+\end{aligned}
 $$
 
 Both feature vectors are real. The residual rows follow the 2D/3D Fourier
-split, with supplied concomitant terms appended when present. Seconds times
-Hz and the integrated field/basis
-products are in cycles; the forward sign is positive. H excludes the first-order
-NFFT, zeroth-order phase, centre correction, CSM, data weights and
-$1/\sqrt{N_v}$. Actual ADC times and their phase reference are retained.
+split and include any supplied concomitant terms. The product of elapsed
+time in seconds and off-resonance in Hz gives phase in cycles, as does
+each integrated coefficient multiplied by its spatial basis function.
+The forward exponent uses a positive sign. The operator evaluates $H$
+at the supplied ADC times relative to the phase reference. The first-order
+NFFT, zeroth-order phase, centre correction, coil sensitivities, data weights
+and $1/\sqrt{N_v}$ normalization are applied separately.
 
-The target is
+The default Global policy targets
 
 $$
 e_H={\|H-\widehat qS^H\|_F\over\sqrt{NN_v}}\leq\epsilon_H,
 \qquad 0<\epsilon_H<1,
 $$
 
-because every original entry has unit modulus. Here $\widehat q$ denotes
-the pure, unscaled coefficients. The factor-level function returns these as
-`q`; the constructed operator's `op.q` additionally contains the
+because every original entry has unit modulus. Here $\widehat q=Q$ denotes
+the pure temporal factor in $H\approx QS^H$. The factor-level function
+returns these coefficients as `q`. The constructed operator's `op.q` includes
 [temporal phase and normalization folding](/theory/low-rank#final-residual-representation).
 Do not compare `op.q * op.basis'` directly with pure H.
 For `epsilon_H=0.01`, the mean squared residual target is $10^{-4}$,
@@ -88,14 +101,14 @@ $$
 \min_{S^HS=I_R,\,\widehat q}\|H-\widehat qS^H\|_F^2.
 $$
 
-For fixed $S$, the optimum is $\widehat q=HS$; optimizing $S$ gives the
+For fixed orthonormal $S$, the optimum is $\widehat q=HS$; optimizing $S$ gives the
 leading right singular vectors of the full H. The minimum squared residual
-is its singular-value tail. [[5]](/references#ref-5 "Eckart C, Young G. The approximation of one matrix by another of lower rank. Psychometrika. 1936;1:211-218.") [[28]](/references#ref-28 "Mirsky L. Symmetric gauge functions and unitarily invariant norms. Q J Math. 1960;11:50-59.")
-The implemented snapshots and gappy fitting approximate this objective without
-forming H; they do not perform its exact global SVD. Global error weights each
-entry equally. For unequal readout lengths the corresponding denominator would
-be $N_v\sum_iN_{t,i}$, rather than an unweighted average of readout percentages;
-the current constructor uses rectangular sample/readout arrays.
+is its singular-value tail. [[5]](/references#ref-5) [[28]](/references#ref-28)
+The implementation approximates this objective with snapshots and gappy
+fitting. It does not require the full matrix or perform its global SVD. Global error weights each
+entry equally. For unequal readout lengths the denominator of $e_H$ would
+be $\sqrt{N_v\sum_iN_{t,i}}$, weighting each readout by its sample count.
+The current constructor uses rectangular sample/readout arrays.
 
 Low rank is input-dependent even for this analytic phase model. For example,
 the square matrix $H_{uv}=\exp(\mathrm{i}2\pi uv/n)$, with
@@ -145,7 +158,7 @@ by the temporal coefficients without enlarging the spatial span. The production
 fit retains the actual ADC times and the corresponding scalar row phases.
 
 Farthest-point selection in this feature geometry is related to metric
-covering methods. [[27]](/references#ref-27 "Gonzalez TF. Clustering to minimize the maximum intercluster distance. Theor Comput Sci. 1985;38:293-306.")
+covering methods. [[27]](/references#ref-27)
 In ideal arithmetic, farthest-first traversal has covering radius at most twice
 the optimal K-centre radius on the finite candidate set. For positive radius,
 the K centres and one farthest remaining point are mutually separated by the
@@ -164,9 +177,10 @@ and the global evaluation population.
 
 ## Weighted snapshot POD
 
-In this derivation, let K be the actual number of selected time rows in $I$;
-the requested budget is an upper limit, since repeated features or a smaller
-candidate set can yield fewer snapshots. Let $k(u)\in\{1,\ldots,K\}$ index
+In this derivation, $K$ is the actual number of selected time rows in $I$.
+The default Global report stores this count as `length(report[].indices)`.
+Its `K` field is the budget, which can exceed the count when phase features
+repeat or the candidate set is smaller. Let $k(u)\in\{1,\ldots,K\}$ index
 the centre assigned to candidate row $u$, so its snapshot row is $I_{k(u)}$,
 and let $w_k$ be the unnormalized assignment count for centre k.
 Construct the spatial snapshot matrix
@@ -178,7 +192,7 @@ $$
 
 Its leading left singular vectors give the parent $Q_0$ of actual width
 $1\leq r_0\leq\min(K,N_v)$ for a successful construction.
-This is weighted snapshot POD. [[25]](/references#ref-25 "Sirovich L. Turbulence and the dynamics of coherent structures. I. Coherent structures. Q Appl Math. 1987;45:561-571.")
+This is weighted snapshot POD. [[25]](/references#ref-25)
 For $Q_0^HQ_0=I$ and $P_0=Q_0Q_0^H$,
 
 $$
@@ -221,15 +235,16 @@ $$
 
 It solves the complex least-squares problem on the selected voxels for each
 actual time row. Gappy POD supplies this sparse-data coefficient recovery
-framework. [[26]](/references#ref-26 "Everson R, Sirovich L. Karhunen-Loève procedure for gappy data. J Opt Soc Am A. 1995;12:1657-1664.")
-The fit map is obtained by thin QR, and H[:,J] is evaluated in time chunks;
-no full H or explicit inverse is required.
+framework. [[26]](/references#ref-26)
+A thin QR solve in ComplexF64 forms the fit map. The builder converts the
+map to the input precision and evaluates $HM_J^T$ in time chunks. It can
+cover the full $H$ in a single chunk on small inputs when $J=N_v$.
 
 The current selector performs column-pivoted QR on the conjugate transpose
 of $Q_0$ restricted to a uniform candidate voxel pool, then adds random unused
 pool points. Its relation to Q-DEIM and oversampled gappy POD is methodological;
 the full-space or randomized-sampling theorems cannot be transferred without
-matching their assumptions. [[16]](/references#ref-16 "Drmač Z, Gugercin S. A new selection operator for the discrete empirical interpolation method. SIAM J Sci Comput. 2016;38:A631-A648.") [[17]](/references#ref-17 "Peherstorfer B, Drmač Z, Gugercin S. Stability of discrete empirical interpolation and gappy proper orthogonal decomposition. SIAM J Sci Comput. 2020;42:A2837-A2864.")
+matching their assumptions. [[16]](/references#ref-16) [[17]](/references#ref-17)
 
 **Conditional gappy bound.** For orthonormal $Q_0$ and full-rank $A_J$,
 
@@ -270,8 +285,9 @@ $$
 =\|E\|_F^2+\|(\widehat q_0-C_*)Q_0^H\|_F^2.
 $$
 
-This identity is rigorous; the implementation evaluates it on a small set of
-time rows over all masked voxels using a stable small solve. It is not a
+After a failed Global prefix check, the implementation evaluates this
+identity for the full rotated parent on selected time rows over all masked
+voxels. It solves the small spatial Gram system by Cholesky factorization. It is not a
 complete-time certificate. A large first term suggests insufficient space;
 a large second term suggests poor coefficient recovery. The thresholds and
 resource increments used to act on that evidence remain empirical choices.
@@ -285,8 +301,10 @@ $$
 \widehat q_{J,R}=H M_J^T\bigl((M_JQ_R)^\dagger\bigr)^H.
 $$
 
-This is the same gappy least-squares fit derived above, now applied to a
-snapshot prefix. During selection, only the required time rows of
+This is the same gappy least-squares fit derived above, assuming the
+sampled prefix has full column rank. For each $J$, pivoted QR uses the
+whole available parent to choose fitting points. All prefixes tested at
+that budget share those points. During selection, only the required time rows of
 $\widehat q_{J,R}$ are evaluated. Let $\mathcal T_i$ be the validation times
 in readout i and $\mathcal V$ the validation voxels. The reported error is
 
@@ -333,7 +351,7 @@ $$
 The implemented blocked QR merges triangular factors and takes the SVD of
 the resulting small matrix; it does not estimate weak tails by subtracting
 leading energy from a Gram total. TSQR provides the factorization background.
-[[22]](/references#ref-22 "Demmel J, Grigori L, Hoemmen M, Langou J. Communication-optimal parallel and sequential QR and LU factorizations. SIAM J Sci Comput. 2012;34:A206-A239.")
+[[22]](/references#ref-22)
 
 The nonzero singular values of $\widetilde H$ equal those of
 $\widehat q_0$, so
@@ -348,10 +366,12 @@ of H. With $e_0=\|H-\widetilde H\|_F/\sqrt{NN_v}$, a conservative total
 bound is
 
 $$
-e_H(R)\leq e_0+
+\begin{aligned}
+e_H(R)&\leq e_0+
 \sqrt{\frac{\sum_{h>R}\sigma_h(\widehat q_0)^2}{NN_v}}
-\leq\gamma_J\frac{\|H(I-P_0)\|_F}{\sqrt{NN_v}}
+\\ &\leq\gamma_J\frac{\|H(I-P_0)\|_F}{\sqrt{NN_v}}
 +\sqrt{\frac{\sum_{h>R}\sigma_h(\widehat q_0)^2}{NN_v}}.
+\end{aligned}
 $$
 
 The first term is not measured exactly at full size, so the spectral tail
@@ -371,10 +391,10 @@ does not establish a globally minimal selected rank.
 ### Nonorthogonal factors and finite precision
 
 For an exact spectral interpretation of existing full-column-rank factors,
-take a thin QR factorization $S=QT$ with $Q^HQ=I$ and replace their
+take a thin QR factorization $S=UT$ with $U^HU=I$ and replace their
 coefficients by $\widehat qT^H$.
 The prediction remains
-$\widehat qS^H=(\widehat qT^H)Q^H$, before spectral recompression. This
+$\widehat qS^H=(\widehat qT^H)U^H$, before spectral recompression. This
 algebra applies equally to local-rSVD/shared factors and joint factors; a fair
 comparison gives both the same final treatment. This is a change of basis
 one can apply to either representation; the legacy optional shared
@@ -410,9 +430,11 @@ For fixed factors and R, independently draw row/voxel pairs uniformly with
 replacement over the complete H and define
 
 $$
-z_a=|H_{u_av_a}-(\widehat q_RS_R^H)_{u_av_a}|^2,
-\qquad e_H^2=\mathbb E[z_a],\qquad
-\widehat e_H^2={1\over m}\sum_{a=1}^mz_a.
+\begin{aligned}
+z_a &= |H_{u_av_a}-(\widehat q_RS_R^H)_{u_av_a}|^2,\\
+e_H^2 &= \mathbb E[z_a],\qquad
+\widehat e_H^2=\frac{1}{m}\sum_{a=1}^m z_a.
+\end{aligned}
 $$
 
 The sample mean is unbiased for squared global error before adaptive selection;
@@ -456,7 +478,7 @@ e_H^2\leq\overline z+
 +\frac{7B_z\log(2/\delta)}{3(m-1)},
 $$
 
-where $s_z^2$ is the unbiased sample variance. [[29]](/references#ref-29 "Maurer A, Pontil M. Empirical Bernstein bounds and sample variance penalization. COLT. 2009. Theorem 4.")
+where $s_z^2$ is the unbiased sample variance. [[29]](/references#ref-29)
 A valid but potentially loose loss bound is
 $B_z=(1+\max_u\|\widehat q_{R,u,:}\|_2\max_v\|S_{R,v,:}\|_2)^2$.
 Here $\delta$ is a statistical failure probability, distinct from the accuracy
@@ -476,8 +498,8 @@ automatically increasing R.
 
 ## Resource adaptation and failure semantics
 
-The initial budgets are at most 128 snapshots, 512 fit points and parent cap 32;
-they are resource starting points, not expected answers. Actual parent width
+The default starting budgets are 128 snapshots, 512 fit points and parent cap 32.
+These are configurable through `adaptive_options`. Actual parent width
 $r_0$ is read from the constructed space. Failed checks can expand J, the
 parent cap or K, subject to `adaptive_options` and `shared_rank_max`.
 
@@ -516,10 +538,10 @@ finite CG and NFFT errors remain separate.
 
 Separable approximation of MRI field modulation predates either path;
 time segmentation and higher-order singular-vector separation are relevant
-foundations. [[30]](/references#ref-30 "Sutton BP, Noll DC, Fessler JA. Fast, iterative image reconstruction for MRI in the presence of field inhomogeneities. IEEE Trans Med Imaging. 2003;22:178-188.") [[2]](/references#ref-2 "Wilm BJ, Barmet C, Pruessmann KP. Fast higher-order MR image reconstruction using singular-vector separation. IEEE Trans Med Imaging. 2012;31:1396-1403; with erratum.")
+foundations. [[30]](/references#ref-30) [[2]](/references#ref-2)
 Snapshot POD, gappy recovery, QR selection and SVD are established numerical
 components. Hierarchical POD and MRI group-patch compression provide additional
-shared-space context, with different algorithms and assumptions. [[23]](/references#ref-23 "Himpe C, Leibner T, Rave S. Hierarchical approximate proper orthogonal decomposition. SIAM J Sci Comput. 2018;40:A3267-A3292.") [[20]](/references#ref-20 "Tian R, Scheffler K. Group-Patch Joint Compression. Magn Reson Med. 2026.")
+shared-space context, with different algorithms and assumptions. [[23]](/references#ref-23) [[20]](/references#ref-20)
 Here the approximated matrix excludes receive sensitivities and all actual
 time rows use one final spatial basis; joint B0/RF compression of grouped
 encoding matrices addresses a different compression target.

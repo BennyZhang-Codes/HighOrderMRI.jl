@@ -33,9 +33,41 @@ LowRank — HighOrderLowRankOp
         └── Weighted CUR
 ```
 
-Weighted CUR uses `method=:direct_shared, strategy=:global, policy=:weighted_cur`.
-It supports fixed and adaptive rank and keeps separate mask and ROI phase
-checks. [Construction options and runnable examples](https://bennyzhang-codes.github.io/HighOrderMRI.jl/dev/guide/weighted-cur)
+## Installation
+
+Use Julia 1.12 or later. Clone the complete repository so Julia can find
+the local `MRIGeometry` package.
+
+```bash
+git clone https://github.com/BennyZhang-Codes/HighOrderMRI.jl.git
+cd HighOrderMRI.jl
+julia --project=. -e 'using Pkg; Pkg.instantiate()'
+```
+
+## Quick start
+
+Run the [Weighted CUR example](demo/WeightedCUR.jl) on the CPU from the
+repository root.
+
+```bash
+julia --project=. demo/WeightedCUR.jl cpu
+```
+
+The example builds two operators from synthetic 3D data, one with an
+adaptive rank and dense factors, the other with a fixed rank and Packed24
+storage. It applies the forward and weighted normal operators and reports
+the rank and sampled phase errors for the full mask and the high-offset ROI.
+
+Select [Weighted CUR](docs/src/guide/weighted-cur.md) with
+`method=:direct_shared`, `strategy=:global` and `policy=:weighted_cur`.
+For a complete iterative reconstruction, see the
+[CPU example with `recon_HOOp`](docs/src/reference/recon-hoop.md#example).
+
+CUDA execution requires a functional [CUDA.jl](https://github.com/JuliaGPU/CUDA.jl)
+installation. Start Julia with `--threads=auto` for
+[multi-GPU execution](docs/src/guide/multi-gpu.md).
+
+## Reconstruction and field processing
 
 - Expanded signal encoding with real solid-harmonic terms through third order
   and optional concomitant-field phase terms.
@@ -57,6 +89,59 @@ See the [algorithm overview](docs/src/guide/operators.md),
 [LowRank methods](docs/src/guide/low-rank.md) for selection, parameters,
 and execution. The [documentation site](https://bennyzhang-codes.github.io/HighOrderMRI.jl/dev/)
 provides the complete guide and API reference.
+
+## Demo
+
+The [2D Weighted CUR demo](demo/WeightedCUR2D.jl) reads the measured data
+with MAT.jl. The EPI example also uses NonuniformFFTs.jl because some
+measured nodes fall outside the range accepted by NFFT.jl on the CPU.
+Install the demo dependencies in your shared Julia environment if needed.
+
+```bash
+julia --project=@v#.# -e 'using Pkg; Pkg.add("MAT")'
+julia --project=. demo/WeightedCUR2D.jl Spiral cpu
+julia --project=@v#.# -e 'using Pkg; Pkg.add(name="NonuniformFFTs", version="0.9.6")'
+julia --project=. demo/WeightedCUR2D.jl EPI cpu
+```
+
+The script saves the complex image and a magnitude preview in `results/`.
+Replace `cpu` with a CUDA device ID or a comma-separated list of IDs.
+Both acquisitions are single-shot. The spiral example selects the rank
+automatically. For the bundled EPI data, automatic selection at 1% gives
+rank 30, which fails the independent phase check. The EPI example uses
+rank 33, selected with a 0.75% target on the development samples.
+Both examples require the independent phase error to stay within 1%
+in the full mask and the high off-resonance region before CG starts.
+
+### Nominal and measured fields
+
+The bundled examples use stored synchronization offsets to interpolate
+measured fields and nominal trajectories at the recorded ADC times.
+The offsets in these MAT files are in ADC sample intervals. `FindDelay`
+returns seconds when its inputs use seconds. See the
+[field preparation guide](docs/src/guide/field-preprocessing.md) and
+[coordinate conventions](docs/src/theory/coordinate-systems.md).
+
+The demo includes 2D single-shot spiral (7 T, 1 mm in-plane resolution,
+approximately 29 ms readout) and 2D single-shot EPI (7 T, 1 mm in-plane
+resolution, approximately 40 ms readout) data. It compares a nominal
+k-space trajectory with field dynamics measured using a Dynamic Field Camera.
+Each pair shows the nominal reconstruction on the left and the measured-field
+reconstruction on the right. The two workflows also differ in zeroth-order
+phase handling, density weights and display scaling. To assess individual
+field orders, use a [controlled comparison](docs/src/guide/reconstruction-protocol.md#isolate-one-field-order-at-a-time).
+
+<table>
+  <tr>
+    <th colspan="4" style="text-align:center">2D Spiral (left) & 2D EPI (right)</th>
+  </tr>
+  <tr>
+    <td><img src="demo/result/7T_2D_Spiral_1p0_200_r4_Nominal.png" width="250"/></td>
+    <td><img src="demo/result/7T_2D_Spiral_1p0_200_r4_Measured.png" width="250"/></td>
+    <td><img src="demo/result/7T_2D_EPI_1p0_200_r4_Nominal.png" width="250"/></td>
+    <td><img src="demo/result/7T_2D_EPI_1p0_200_r4_Measured.png" width="250"/></td>
+  </tr>
+</table>
 
 ## How to Cite
 
@@ -128,51 +213,6 @@ probes: improving acquisition efficiency and accuracy. In: *Proceedings of the
 ```
 
 </details>
-
-## Installation
-
-HighOrderMRI.jl requires Julia 1.12 or later. CI tests both the minimum
-supported Julia 1.12 release and the latest stable Julia 1.x release; the
-documentation checks use Julia 1.12. The repository
-currently carries `MRIGeometry` as a local subpackage, so clone the complete
-repository:
-
-```bash
-git clone https://github.com/BennyZhang-Codes/HighOrderMRI.jl.git
-cd HighOrderMRI.jl
-julia --project=. -e 'using Pkg; Pkg.instantiate()'
-```
-
-Then start Julia with the project and load the package:
-
-```julia
-using HighOrderMRI
-```
-
-CUDA execution additionally requires a functional
-[CUDA.jl](https://github.com/JuliaGPU/CUDA.jl) installation. Start Julia with
-`--threads=auto` when multiple GPUs participate.
-
-## Demo
-
-For MRI reconstruction incorporating measured field dynamics, we first estimate the synchronization delay between the MRI data and the field measurements. The final reconstruction is then performed using the synchronized field dynamics.
-
-The demo includes 2D single-shot spiral (7 T, 1 mm in-plane resolution,
-approximately 29 ms readout) and 2D single-shot EPI (7 T, 1 mm in-plane
-resolution, approximately 40 ms readout) data. It compares a nominal
-k-space trajectory with field dynamics measured using a Dynamic Field Camera.
-
-<table>
-  <tr>
-    <th colspan="4" style="text-align:center">2D Spiral (left) & 2D EPI (right)</th>
-  </tr>
-  <tr>
-    <td><img src="demo/result/7T_2D_Spiral_1p0_200_r4_Nominal.png" width="250"/></td>
-    <td><img src="demo/result/7T_2D_Spiral_1p0_200_r4_Measured.png" width="250"/></td>
-    <td><img src="demo/result/7T_2D_EPI_1p0_200_r4_Nominal.png" width="250"/></td>
-    <td><img src="demo/result/7T_2D_EPI_1p0_200_r4_Measured.png" width="250"/></td>
-  </tr>
-</table>
 
 ## License
 

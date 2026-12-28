@@ -1,25 +1,24 @@
 # API reference
 
-Each reference page covers a public type, constructor, or related function
-group. The [Theory](/theory/encoding-model) pages explain the equations;
-the [Guide](/guide/operators) pages describe configuration and use.
+Use this page to look up arguments, defaults and return types. The
+[method comparison](/guide/operators) explains which constructor to use.
+See [symbols and notation](/theory/symbols) for units and array dimensions.
 
 <!--@include: ../.generated/api/highordermri.md-->
 
 ## Encoding model and operators
 
 - [`Grid` and `basisfunc_spha`](/reference/grid-basis): physical reconstruction grid and real solid-harmonic basis evaluation.
-- [`HighOrderExplicitOp`](/reference/highorderexplicitop): Explicit family selector for Array or CUDA acceleration.
-- [Explicit Array options](/reference/explicit-array): array-based explicit encoding.
-- [Explicit CUDA options](/reference/explicit-cuda): Direct kernel and GEMM and phase-reuse with blocked/cached cuBLAS, with `gpus` selecting single- or multi-GPU execution.
-- [`explicit_gpu_normal`](/reference/explicit-cuda#weighted-normal): resident weighted normal from raw square-root weights; distinct from `normalOperator(op,D)` with an already squared diagonal.
-- [`HighOrderLowRankOp`](/reference/highorderlowrankop): Per-readout, Incremental Shared and Direct Shared residual-phase construction, including bounded streaming/regeneration and rank-sharded multi-GPU execution.
+- [`HighOrderExplicitOp`](/reference/highorderexplicitop): choose Array or a CUDA implementation.
+- [Explicit Array options](/reference/explicit-array): direct phase evaluation on the CPU or GPU.
+- [Explicit CUDA options](/reference/explicit-cuda): choose the Direct kernel or use GEMM with phase reuse.
+- [`explicit_gpu_normal`](/reference/explicit-cuda#weighted-normal): form the weighted normal operator from residual multipliers. The [optimized normal](/guide/reconstruction#density-weighting) `normalOperator(op, D)` takes their squared magnitudes.
+- [`HighOrderLowRankOp`](/reference/highorderlowrankop): construct a Per-readout, Incremental Shared or Direct Shared operator.
 
 ## Reconstruction
 
 - [`recon_HOOp`](/reference/recon-hoop): iterative reconstruction wrapper, raw sample-weight convention, CPU/CUDA input requirements, and backend cleanup.
 - [`samplingDensity`](/reference/sampling-density): square-root sampling-density weights for non-Cartesian reconstruction.
-
 - [`CoilCombineSOS`](/reference/coil-combine-sos): root-sum-of-squares combination along the selected coil dimension.
 
 ## Coil compression
@@ -35,7 +34,7 @@ the [Guide](/guide/operators) pages describe configuration and use.
 
 - [`GIRFModel`](/reference/girf-model): typed frequency-domain GIRF representation.
 - [`apply_girf`](/reference/apply-girf): predict realized field channels from nominal physical gradients.
-- [`InterpTrajTime`](/reference/interp-traj-time): interpolate field/trajectory coefficients to requested ADC times.
+- [`InterpTrajTime`](/reference/interp-traj-time): interpolate trajectory and field coefficients onto a specified time grid.
 - [`FindDelay`](/reference/find-delay): single-acquisition model-based field/data synchronization.
 - [`FindDelay_multishot`](/reference/find-delay-multishot): shared-delay estimation for multi-shot data.
 
@@ -49,7 +48,3 @@ the [Guide](/guide/operators) pages describe configuration and use.
 - [Array and signal utilities](/reference/utilities): CPU/GPU conversion, trajectory-gradient conversion, resizing, cropping, and factor helpers.
 - [Plotting helpers](/reference/plotting): common visualization functions.
 - [Resource lifecycle](/reference/resources): explicit cleanup and safe replacement of large low-rank operators.
-
-::: tip Reference vs. methods
-Use these pages to check calling conventions and returned objects. Use [Symbols and notation](/theory/symbols), the [expanded encoding model](/theory/encoding-model), [low-rank shared subspace](/theory/low-rank), and the relevant Guide page when interpreting units, phase conventions, approximation parameters, or validation requirements.
-:::

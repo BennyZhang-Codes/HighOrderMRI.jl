@@ -1,0 +1,15 @@
+pad \mathbf P
+
+crop \mathbf P^{\mathsf H}
+
+fft \mathbf F_{\mathrm{os}}
+
+adjoint \mathbf F_{\mathrm{os}}^{\mathsf H}
+
+gather
+  (\mathbf G a)_{\class{time}{u}}=
+  \sum_j G_{uj}\,\class{space}{a_j}
+
+scatter
+  (\mathbf G^{\mathsf H}b)_{\class{space}{j}}=
+  \sum_u \overline{G_{uj}}\,\class{time}{b_u}

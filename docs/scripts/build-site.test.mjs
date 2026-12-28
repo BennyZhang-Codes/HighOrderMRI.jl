@@ -15,8 +15,8 @@ function fixture(t) {
   t.after(() => rmSync(repo, { recursive: true, force: true }))
   const docs = join(repo, 'docs')
   mkdirSync(join(docs, 'src', '.vitepress'), { recursive: true })
-  mkdirSync(join(docs, 'figures'))
-  writeFileSync(join(docs, 'figures', 'source.tex'), '% frozen figure source')
+  mkdirSync(join(docs, 'src', 'public'))
+  writeFileSync(join(docs, 'src', 'public', 'figure.svg'), '<svg/>')
   writeFileSync(join(docs, 'src', 'index.md'), 'frozen release prose')
   writeFileSync(join(docs, 'src', '.vitepress', 'config.mts'), 'export default {}')
   writeFileSync(join(docs, 'api-map.toml'), 'schema_version = 1')
@@ -31,13 +31,14 @@ function fixture(t) {
     return result.stdout.trim()
   }
   git('init', '--quiet')
-  git('add', 'docs/src', 'docs/api-map.toml', 'docs/figures', 'docs/package.json')
+  git('add', 'docs/src', 'docs/api-map.toml', 'docs/package.json')
   git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--quiet', '-m', 'Frozen website content')
   const sha = git('rev-parse', 'HEAD')
   const config = { schema_version: 1, stable: 'v0.1.0', releases: [{ version: 'v0.1.0', code_sha: sha, docs_sha: sha }] }
   writeFileSync(join(docs, 'code-version.json'), JSON.stringify({ schema_version: 1, code_sha: sha }))
   const save = () => writeFileSync(join(docs, 'versions.json'), JSON.stringify(config))
   save()
+  rmSync(join(docs, 'src', 'public', 'figure.svg'))
   writeFileSync(join(docs, 'src', 'index.md'), 'new dev prose')
   let failVersion = null
   const calls = []
@@ -50,6 +51,8 @@ function fixture(t) {
       const source = args[args.indexOf('build') + 1]
       const out = args[args.indexOf('--outDir') + 1]
       mkdirSync(out, { recursive: true })
+      const figure = join(source, 'public', 'figure.svg')
+      if (existsSync(figure)) cpSync(figure, join(out, 'figure.svg'))
       writeFileSync(join(out, 'index.html'), readFileSync(join(source, 'index.md')))
     }
     return { status: 0 }
@@ -72,6 +75,9 @@ test('candidate builds dev, frozen release and stable together', t => {
   assert.equal(readFileSync(join(pages, 'dev/index.html'), 'utf8'), 'new dev prose')
   assert.equal(readFileSync(join(pages, 'v0.1.0/index.html'), 'utf8'), 'frozen release prose')
   assert.equal(readFileSync(join(pages, 'stable/index.html'), 'utf8'), 'frozen release prose')
+  assert.ok(!existsSync(join(pages, 'dev/figure.svg')))
+  assert.equal(readFileSync(join(pages, 'v0.1.0/figure.svg'), 'utf8'), '<svg/>')
+  assert.equal(readFileSync(join(pages, 'stable/figure.svg'), 'utf8'), '<svg/>')
   assert.match(readFileSync(join(pages, 'index.html'), 'utf8'), /\.\/stable\//)
   assert.equal(result.versions.length, 3)
   assert.ok(result.versions.every(version => version.preview))

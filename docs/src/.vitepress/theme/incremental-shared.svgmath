@@ -1,0 +1,87 @@
+field \mathbf H_i
+
+static \Delta B_0
+
+nt N_t
+
+nv N_v
+
+indices i=1,\ldots,N_{\mathrm{ro}}
+
+local
+  \mathbf H_i\approx\class{time}{\mathbf U_{i,L}}
+  \class{space}{\widetilde{\mathbf V}_i^{\mathsf H}}
+
+spatial \class{space}{\widetilde{\mathbf V}_i}
+
+basis \class{space}{\mathbf S}
+
+coeff \overline{\mathbf C}_i
+
+localSize N_v\times L
+
+basisSize N_v\times R
+
+coeffSize R\times L
+
+weights
+  \class{time}{\widehat{\mathbf q}_i}=\class{time}{\mathbf U_{i,L}}\overline{\mathbf C}_i^{\mathsf H}
+
+concatenate \rightarrow\class{time}{\mathbf q}
+
+encoding
+  \mathbf A_c\approx\sum_{r=1}^R\operatorname{diag}(\class{time}{\mathbf q_r})\,
+  \mathcal F\,\operatorname{diag}(\class{space}{\mathbf s_r}^*)\,\mathbf C_c
+
+modes \class{time}{\mathbf q_r},\class{space}{\mathbf s_r}
+
+rankIndex r
+
+calls N_{\mathrm{ro}} L\rightarrow\class{space}{R}
+
+init \class{space}{\mathbf S}\in\mathbb C^{N_v\times 0},\quad i=1
+
+rsvd
+  \mathbf H_i\approx\class{time}{\mathbf U_{i,L}}\boldsymbol\Sigma_{i,L}
+  \class{space}{\mathbf V_{i,L}^{\mathsf H}}=\class{time}{\mathbf U_{i,L}}
+  \class{space}{\widetilde{\mathbf V}_i^{\mathsf H}}
+
+project
+  \overline{\mathbf C}_i=\class{space}{\mathbf S^{\mathsf H}\widetilde{\mathbf V}_i}
+
+residual
+  \mathbf Z_i=\class{space}{\widetilde{\mathbf V}_i}-\class{space}{\mathbf S}\overline{\mathbf C}_i
+
+criterion
+  \displaystyle\frac{\|\mathbf Z_i\|_F}{\|\class{space}{\widetilde{\mathbf V}_i}\|_F}\leq\tau\;?
+
+augmentQ \mathbf Q
+
+augmentZ \mathbf Z_i
+
+orthogonal
+  \class{space}{\mathbf S^{\mathsf H}}\mathbf Q=0,\quad \mathbf Q^{\mathsf H}\mathbf Q=\mathbf I
+
+append \class{space}{\mathbf S}\leftarrow[\class{space}{\mathbf S},\mathbf Q]
+
+more i<N_{\mathrm{ro}}\;?
+
+next i\leftarrow i+1
+
+output \class{space}{\mathbf S}=[\class{space}{\mathbf s_1},\ldots,\class{space}{\mathbf s_R}],
+
+stored \{\overline{\mathbf C}_i\}
+
+index i,c
+
+coil \mathbf C_c
+
+transform \mathcal F
+
+tolerance \tau
+
+readouts N_{\mathrm{ro}}
+
+norm \|\cdot\|_F
+
+adjoint (\cdot)^{\mathsf H}

@@ -36,7 +36,10 @@ After supplying acquisition arrays, the intended call is:
 ```
 
 Use explicit ADC times and preserve sample-within-shot ordering in `data`.
-The generated API below specifies all shapes, types and the actual defaults.
+Use nine coefficient columns for the three-digit setting above. With
+16 columns, pass four digits, for example `recon_terms="1111"`. Both delay
+estimators [differentiate every column](/guide/field-preprocessing#model-based-delay-estimation)
+and use the first-order rows directly for density estimation.
 
 ::: warning Current estimator restrictions
 The overload that omits `datatime` builds an incorrect time-array shape.

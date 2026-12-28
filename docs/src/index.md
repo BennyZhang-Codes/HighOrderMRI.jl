@@ -1,5 +1,6 @@
 ---
 layout: home
+reconstructionFlow: true
 
 title: HighOrderMRI.jl
 titleTemplate: false
@@ -8,51 +9,37 @@ description: GPU-accelerated Cartesian and non-Cartesian MRI reconstruction with
 
 hero:
   name: HighOrderMRI.jl
-  text: Higher-order MRI reconstruction
-  tagline: Explicit and LowRank encoding operators for Cartesian and non-Cartesian MRI, with off-resonance and higher-order phase correction.
+  text: Higher-order MRI <span>reconstruction</span>
+  tagline: Reconstruct Cartesian and non-Cartesian MRI data in Julia. Account for static off-resonance and time-varying fields up to third order.
   actions:
     - theme: brand
-      text: Get Started
+      text: Get started
       link: /getting-started
     - theme: alt
-      text: Explore Theory
+      text: Encoding model
       link: /theory/encoding-model
-    - theme: alt
-      text: Validation Strategy
-      link: /guide/validation
 
 features:
-  - title: Dynamic field encoding
-    details: Represent measured or predicted field evolution with real solid-harmonic terms through third order.
-    link: /theory/encoding-model
-  - title: Explicit GPU encoding
-    details: Evaluate the expanded signal model with array-based or fused CUDA implementations, including supported multi-GPU execution.
-    link: /guide/explicit
-  - title: LowRank construction methods
-    details: Choose Per-readout, Incremental Shared, or Direct Shared with Per-readout and Global strategies.
-    link: /guide/low-rank
-  - title: Field-monitoring workflow
-    details: Combine dynamic field measurements or predictions with synchronization, preprocessing, and iterative reconstruction.
+  - title: Prepare the fields
+    details: Convert measurements or GIRF predictions to phase coefficients.
     link: /guide/field-preprocessing
+  - title: Explicit
+    details: Evaluate the full phase with Array, direct CUDA kernels or GEMM.
+    link: /guide/explicit
+  - title: LowRank
+    details: Compare Per-readout, Incremental Shared and Direct Shared.
+    link: /guide/low-rank
+  - title: Reconstruct an image
+    details: Apply sample weights, solve for the image and check the residual.
+    link: /guide/reconstruction
 ---
 
-::: warning Research software
-HighOrderMRI.jl is under active development. Regression tests establish implementation consistency but do not constitute independent physical validation. Use the [validation strategy](/guide/validation) to distinguish numerical from physical evidence and the [reconstruction protocol](/guide/reconstruction-protocol) to keep comparison conventions fixed.
-:::
+## One signal model, two ways to evaluate it {#common-signal-model-alternative-numerical-implementations}
 
-## Common signal model, alternative numerical implementations
-
-HighOrderMRI.jl keeps the target signal model fixed while selecting either
-[Explicit](/guide/explicit) or [LowRank](/guide/low-rank) execution.
-
-| Family entry | Numerical representation | Choices |
-|:--|:--|:--|
-| `HighOrderExplicitOp` | Explicit expanded phase | Array; CUDA acceleration with Direct kernel or GEMM and phase-reuse |
-| `HighOrderLowRankOp` | NFFT plus low-rank residual phase | Per-readout, Incremental Shared, Direct Shared |
-
-Direct Shared has Per-readout and Global strategies. Explicit uses Array by
-default; LowRank uses Incremental Shared. LowRank factorization and NFFT
-interpolation introduce separate numerical errors.
+For sample $j$ in readout $i$, the predicted signal in coil $c$ sums contributions from all
+$N_v$ voxels in the mask. Each contribution depends on the complex image
+value $m_v$, the receive sensitivity $C_{vc}$ and the accumulated phase
+$\Phi_{jiv}$ in cycles.
 
 The common signal model is:
 
@@ -64,8 +51,28 @@ y_{jic}
 m_v C_{vc}\exp\!\left(\mathrm{i}2\pi\Phi_{jiv}\right).
 $$
 
-A controlled comparison should therefore proceed hierarchically: establish agreement between the explicit implementations, quantify the low-rank approximation against a fixed explicit reference, and then evaluate the complete signal model against an independent numerical or physical reference.
+| Constructor | Encoding | Options |
+|:--|:--|:--|
+| `HighOrderExplicitOp` | Direct phase evaluation | [Array, Direct kernel or GEMM](/guide/explicit) |
+| `HighOrderLowRankOp` | NUFFT and low-rank modulation | [Per-readout, Incremental Shared or Direct Shared](/guide/low-rank) |
 
-## Suggested reading order
+Explicit defaults to Array and LowRank to Incremental Shared. When
+evaluating LowRank accuracy, check the phase approximation and NUFFT
+interpolation separately.
 
-Start with **[Getting Started](/getting-started)** for installation and a minimal operator example. Continue with the **[architecture overview](/concepts-overview)** and **[expanded encoding model](/theory/encoding-model)** before preparing dynamic field coefficients. For reconstruction studies, use **[Choose an operator](/guide/operators)** together with the **[reconstruction workflow](/guide/reconstruction)**. Accuracy and performance results should be interpreted using the **[scientific validation strategy](/guide/validation)** and the fixed conventions in the **[reconstruction protocol](/guide/reconstruction-protocol)**.
+::: info Research software
+Numerical tests check the implementation. To assess the model for a
+particular acquisition, see [physical validation](/guide/validation#end-to-end-physical-validation)
+and [reconstruction conventions](/guide/reconstruction-protocol).
+:::
+
+## Where to start {#suggested-reading-order}
+
+- **First reconstruction.** Run the [CPU example](/getting-started), then
+  follow the [reconstruction workflow](/guide/reconstruction) to apply
+  sample weights and check the solver residual.
+- **Working with acquired data.** Check [coordinates and phase](/theory/coordinate-systems)
+  and [ADC timing](/guide/field-preprocessing) before building the operator.
+- **Comparing methods.** Select an [encoding method](/guide/operators),
+  choose a [reference](/guide/validation) and measure [runtime and memory use](/guide/performance)
+  under the same conditions.

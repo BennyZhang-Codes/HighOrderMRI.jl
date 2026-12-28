@@ -51,8 +51,10 @@ println(output_dir)
   start at one dwell, whereas interpolation helpers use a zero time origin.
 - `plt_bfield`/`plt_bfield_com` plot the first nine columns with fixed field-basis
   labels and mT/m^p units. They do not convert phase into a magnetic field.
-- The GIRF forms of `plt_grad` accept Hz/m and convert displayed values to mT/m;
-  the geometry forms document their own coordinate and unit contracts below.
+- The GIRF forms of `plt_grad` accept Hz/m and convert displayed values to mT/m.
+  Check the calibration before plotting. With three outputs the plot treats
+  all three as linear channels. With four or more it selects channels 2–4
+  in x/y/z order. The geometry forms have their own contracts below.
 - In `plt_image`, specifying only one of `vmin` and `vmax` currently recomputes
   both from quantiles. Supply both to retain explicit limits.
 - `plt_scatter` currently accepts but does not forward `marker`, `marker_size`

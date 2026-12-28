@@ -103,7 +103,6 @@ include("sources.jl")
 include("archive.jl")
 include("pages.jl")
 include("preview.jl")
-include("dark_svg.jl")
 include("cli.jl")
 
 end

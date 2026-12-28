@@ -1,0 +1,17 @@
+coils \class{space}{Z_{vc}}=m_v C_{vc}
+
+phase P_b((j,i),v)=\exp\!\big(2\pi\mathrm{i}\,\Phi_{jiv}\big)
+
+block P_b
+
+entry P_b((j,i),v)
+
+forward \class{time}{Y_b}=P_b\class{space}{Z}
+
+weight \class{time}{Y_b}\leftarrow W_b^{\mathsf H}W_b\,\class{time}{Y_b}
+
+adjoint \class{space}{U}\leftarrow\class{space}{U}+P_b^{\mathsf H}\class{time}{Y_b}
+
+combine
+  (A^{\mathsf H}W^{\mathsf H}WA m)_v=
+  \frac{1}{N_v}\sum_c \overline{C_{vc}}\,\class{space}{U_{vc}}

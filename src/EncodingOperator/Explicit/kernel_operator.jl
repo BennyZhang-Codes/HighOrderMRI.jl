@@ -48,7 +48,21 @@ function LinearOperatorCollection.normalOperator(
 end
 
 function Base.close(op::CUDAExplicitOp)
-    isnothing(op.gpu_operator) || close(op.gpu_operator)
+    backend = op.gpu_operator
+    isnothing(backend) && return nothing
+    with_gpu_cleanup() do release
+        release(close, backend)
+        # Five-argument mul! can replace the borrowed handles with scratch
+        # owned by this wrapper. Square operators use one vector for both.
+        if op.Mv isa CuArray && op.Mv !== backend.Mv
+            release(CUDA.unsafe_free!, op.Mv)
+        end
+        if op.Mtu isa CuArray && op.Mtu !== backend.Mtu && op.Mtu !== op.Mv
+            release(CUDA.unsafe_free!, op.Mtu)
+        end
+        op.Mv = backend.Mv
+        op.Mtu = backend.Mtu
+    end
     return nothing
 end
 

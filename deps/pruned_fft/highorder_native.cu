@@ -1,11 +1,12 @@
 #include <cuda_runtime.h>
 #include <stdint.h>
 
-template<int B, bool Recurrence,int Unroll=1>
+template<int B, bool Recurrence,int Unroll=1,bool Fused=false>
 __device__ __forceinline__ void gather_body(float2* __restrict__ samples,
         const float2* __restrict__ grid,const int32_t* __restrict__ starts,
         const float* __restrict__ windows,const int32_t* __restrict__ permutation,
-        int nx,int ny,int nz,int nt,int nf,float prefactor) {
+        int nx,int ny,int nz,int nt,int nf,float prefactor,
+        const float2* __restrict__ q=nullptr) {
     int t=blockIdx.x*blockDim.x+threadIdx.x,p=t/8,lane=t%8;
     if(p>=nt) return;
     int sx=starts[p]-3,sy=starts[p+nt]-3,sz=starts[p+2*nt]-3;
@@ -49,8 +50,19 @@ __device__ __forceinline__ void gather_body(float2* __restrict__ samples,
     if(lane==0) {
         int j=permutation[p]-1;
         #pragma unroll
-        for(int coil=0;coil<B;++coil)
-            samples[j+nt*coil]=make_float2(sum[coil].x*prefactor,sum[coil].y*prefactor);
+        for(int coil=0;coil<B;++coil) {
+            int off=j+nt*coil;
+            if constexpr(Fused) {
+                // Round the interpolation before applying Q and summing modes.
+                float2 z=samples[off],b=q[j];
+                float a=__fmul_rn(sum[coil].x,prefactor),c=__fmul_rn(sum[coil].y,prefactor);
+                float dx=__fsub_rn(__fmul_rn(a,b.x),__fmul_rn(c,b.y));
+                float dy=__fadd_rn(__fmul_rn(c,b.x),__fmul_rn(a,b.y));
+                samples[off]=make_float2(__fadd_rn(z.x,dx),__fadd_rn(z.y,dy));
+            } else {
+                samples[off]=make_float2(sum[coil].x*prefactor,sum[coil].y*prefactor);
+            }
+        }
     }
 }
 
@@ -144,11 +156,12 @@ __device__ __forceinline__ void spread_body(float2* __restrict__ grid,
 
 // Cache the same twelve tile-local 1D window values. Zero entries encode
 // stencil exclusion; valid contributions use the original Float32 product.
-template<int B>
+template<int B,bool Fused=false>
 __device__ __forceinline__ void spread_coeffs_body(float2* __restrict__ grid,
         const float2* __restrict__ samples,const int32_t* __restrict__ ids,
         const int32_t* __restrict__ chunks,const float* __restrict__ coefficients,
-        const int32_t* __restrict__ permutation,int nc,int nx,int ny,int nz,int nt,int nf) {
+        const int32_t* __restrict__ permutation,int nc,int nx,int ny,int nz,int nt,int nf,
+        const float2* __restrict__ q=nullptr,const float* __restrict__ weights=nullptr,int weighted=0) {
     constexpr int P=32,fields=12+2*B;
     extern __shared__ __align__(16) float tile_values[];
     int chunk=blockIdx.x,tid=threadIdx.x;
@@ -173,6 +186,14 @@ __device__ __forceinline__ void spread_coeffs_body(float2* __restrict__ grid,
             #pragma unroll
             for(int coil=0;coil<B;++coil) {
                 float2 value=samples[j+nt*coil];
+                if constexpr(Fused) {
+                    // The input contains the sum over all rank shards.
+                    float2 u=q[j];
+                    float d=weighted ? weights[j] : 1.f;
+                    float a=__fadd_rn(__fmul_rn(value.x,u.x),__fmul_rn(value.y,u.y));
+                    float b=__fsub_rn(__fmul_rn(value.y,u.x),__fmul_rn(value.x,u.y));
+                    value=make_float2(__fmul_rn(a,d),__fmul_rn(b,d));
+                }
                 tile_values[offset+12+2*coil]=value.x;tile_values[offset+13+2*coil]=value.y;
             }
         }
@@ -218,5 +239,16 @@ SPREAD(8)
 SPREAD_COEFFS(2)
 SPREAD_COEFFS(4)
 SPREAD_COEFFS(8)
+
+// Four-coil rank shards fuse temporal modulation with interpolation and spreading.
+extern "C" __global__ void native_gather_u9_4_q(float2* s,const float2* g,const int32_t* a,
+        const float* w,const int32_t* p,int x,int y,int z,int t,int f,float n,const float2* q) {
+    gather_body<4,false,9,true>(s,g,a,w,p,x,y,z,t,f,n,q);
+}
+extern "C" __global__ void native_spread_coeffs_4_q(float2* g,const float2* s,const int32_t* ids,
+        const int32_t* chunks,const float* coeff,const int32_t* p,int nc,int x,int y,int z,int t,int f,
+        const float2* q,const float* w,int weighted) {
+    spread_coeffs_body<4,true>(g,s,ids,chunks,coeff,p,nc,x,y,z,t,f,q,w,weighted);
+}
 
 #include "highorder_rank.cu"
