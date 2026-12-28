@@ -63,3 +63,39 @@ function rank_shared_schedule(
     end
     return (; ranks, local_ranks, parties)
 end
+
+
+function validate_rank_batch_coils(ncha)
+    ncha >= 4 && ncha % 4 == 0 || throw(ArgumentError("coil_rank_batched requires a multiple of four coils"))
+    return nothing
+end
+
+function rank_batch_worker_count(nrank, ncha, ngpu)
+    validate_rank_batch_coils(ncha)
+    min(nrank, ngpu) >= 2 || throw(ArgumentError("coil_rank_batched requires at least two ranks and two GPUs"))
+    return min(ngpu, nrank, ncha÷4+1)
+end
+
+function rank_worker_count(nrank, ncha, ngpu, options)
+    return is_rank_batched(options) ? rank_batch_worker_count(nrank, ncha, ngpu) : min(ngpu, nrank, ncha)
+end
+
+"""
+    rank_batch_schedule(nrank, ncha, nworker)
+
+Assign contiguous four-coil batches to peers. The primary takes the first
+`shared[j]` modes of peer `j`'s first batch. Balance mode-batch counts subject
+to splitting at most one batch per peer.
+"""
+function rank_batch_schedule(nrank, ncha, nworker)
+    rank_batch_worker_count(nrank, ncha, nworker) == nworker ||
+        throw(ArgumentError("too few four-coil batches for the requested workers"))
+    batches = balanced_channel_ranges(ncha÷4, nworker-1)
+    target, extra = divrem(nrank*(ncha÷4), nworker)
+    shared = map(eachindex(batches)) do j
+        # Give the first extra mode to the primary and the rest to the last peers.
+        work = target + (j > nworker-extra)
+        clamp(length(batches[j])*nrank - work, 1, nrank-1)
+    end
+    return (; batches, shared)
+end

@@ -51,7 +51,7 @@ function RankSharedPipeline(schedule, nv, nt)
         partial = [[pinned(nt) for _ in 1:maximum(row)] for row in eachrow(slots)]
         return RankSharedPipeline(workers, slots, buffers, coils, totals, partial)
     catch
-        free_pinned_buffers!(buffers)
+        free_pinned_buffers!(buffers; setup_failed=true)
         rethrow()
     end
 end
@@ -66,10 +66,10 @@ function Base.close(pipe::RankSharedPipeline)
     return nothing
 end
 
-function rank_coil_worker(shard, count)
+function rank_coil_worker(shard, count, own)
     slots = map(1:count) do j
-        coil = j == 1 ? shard.coil : similar(shard.coil)
-        adc = j == 1 ? shard.workspace.k_channel : similar(shard.workspace.k_channel)
+        coil = j == 1 ? shard.coil : own(similar(shard.coil))
+        adc = j == 1 ? shard.workspace.k_channel : own(similar(shard.workspace.k_channel))
         RankCoilSlot(coil, adc, CUDA.CuEvent(), CUDA.CuEvent(), CUDA.CuEvent(), CUDA.CuEvent(), CUDA.CuEvent())
     end
     return RankCoilWorker(slots, CUDA.CuStream(), CUDA.CuStream(), CUDA.CuStream())

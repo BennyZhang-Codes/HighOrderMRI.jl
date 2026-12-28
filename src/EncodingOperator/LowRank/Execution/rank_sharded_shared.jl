@@ -32,7 +32,7 @@ end
 
 mutable struct RankSharedState{T<:AbstractFloat,S<:RankSharedShard{T},A}
     schedule     :: A
-    pipeline     :: Union{Nothing,RankSharedPipeline}
+    pipeline     :: Union{Nothing,RankSharedPipeline,RankBatchPipeline}
     workers      :: Vector{DistributedGPUWorker}
     shards       :: Vector{S}
     primary_gpu  :: Int
@@ -78,9 +78,25 @@ LinearOperators.storage_type(op::RankSharedNormalOp) = typeof(op.Mv)
 Base.eltype(::RankSharedNormalOp{T}) where {T} = Complex{T}
 
 
-function fold_rank_shared_phases!(q::Matrix{Complex{T}}, kspha, nodes, shape, nVox, center) where {T}
-    # Use the same GPU pointwise phase/normalization operations as the resident
-    # operator, but upload a bounded number of temporal columns at a time.
+function rank_phase_buffer(q, buffer_bytes)
+    nt, nr = size(q)
+    columns = min(nr, buffer_bytes ÷ (nt * sizeof(eltype(q))))
+    if columns > 1
+        try
+            return CuMatrix{eltype(q)}(undef, nt, columns)
+        catch err
+            # The FFT plan may have consumed the available memory since the check.
+            err isa CUDA.OutOfGPUMemoryError ||
+                (err isa CUDA.CuError && err.code == CUDA.ERROR_OUT_OF_MEMORY) || rethrow()
+        end
+    end
+    return CuMatrix{eltype(q)}(undef, nt, 1)
+end
+
+
+function fold_rank_shared_phases!(q::Matrix{Complex{T}}, kspha, nodes, shape, nVox, center;
+    buffer_bytes=0) where {T}
+    isempty(q) && return nothing
     zeroth_phase = CuArray(vec(kspha[1:1, :, :]))
     zeroth = exp.(Complex{T}(0, T(2π)) .* zeroth_phase)
     CUDA.unsafe_free!(zeroth_phase)
@@ -93,19 +109,24 @@ function fold_rank_shared_phases!(q::Matrix{Complex{T}}, kspha, nodes, shape, nV
         CUDA.unsafe_free!(correction)
         CUDA.unsafe_free!(zeroth)
     end
+    buffer = nothing
     try
+        buffer = rank_phase_buffer(q, buffer_bytes)
+        nt, nr = size(q)
+        width = size(buffer, 2)
         scale = inv(sqrt(T(nVox)))
-        for r in axes(q, 2)
-            column = CuArray(@view q[:, r:r])
-            try
-                column .*= scale .* reshape(phase, :, 1)
-                copyto!(q, (r-1)*size(q,1)+1, column, 1, size(q,1))
-            finally
-                CUDA.unsafe_free!(column)
-            end
+        for r in 1:width:nr
+            offset = 1 + (r-1)*nt
+            count = nt * min(width, nr-r+1)
+            copyto!(buffer, 1, q, offset, count)
+            # A short final block reuses the buffer. Only its valid columns
+            # are copied back to the host master.
+            buffer .*= scale .* phase
+            copyto!(q, offset, buffer, 1, count)
         end
         CUDA.synchronize()
     finally
+        isnothing(buffer) || CUDA.unsafe_free!(buffer)
         CUDA.unsafe_free!(phase)
     end
     return nothing
@@ -154,46 +175,111 @@ function rank_shared_channel_ranges(nCha, ranks, nVox, nPoint, nGrid; primary_wo
 end
 
 
-# A grid depends only on the acquisition and mask. Keep ownership here until
-# the audited factors have been deployed on the corresponding worker.
-function with_rank_plans(f, nodes, mask_idx, dims, gpus, nworker, options)
-    # Leave room for the simultaneous phase projection. Allow for an FFT grid up to twice each
-    # extent, point records plus scratch, and spatial maps plus mask indices.
-    reserve = 64 * prod(big.(dims)) + 160 * big(size(nodes, 2))*size(nodes, 3) + 20 * big(length(mask_idx))
+# Keep the per-worker grid interface while owning a single transfer pipeline.
+mutable struct RankBatchPlans <: AbstractVector{Any}
+    grids    :: Vector{Any}
+    pipeline :: Union{Nothing,RankBatchPipeline}
+end
+
+Base.size(plans::RankBatchPlans) = size(plans.grids)
+Base.getindex(plans::RankBatchPlans, i::Int) = plans.grids[i]
+function Base.setindex!(plans::RankBatchPlans, grid, i::Int)
+    plans.grids[i] = grid
+    return plans
+end
+
+
+# Allow for an FFT grid up to twice each extent, point records plus
+# scratch, and spatial maps plus mask indices.
+function rank_plan_bytes(dims, nt, nv, options)
+    grid = 64 * prod(big.(dims))
+    extra = is_rank_batched(options) ? 3grid + options.coefficient_cache_bytes : 0
+    return grid + 160 * big(nt) + 20 * big(nv) + extra
+end
+
+# Grids and transfer buffers depend only on the acquisition, mask and worker
+# count. Keep ownership here until deployment of the audited factors.
+function with_rank_plans(f, nodes, mask_idx, dims, gpus, nworker, options; host_slack=typemax(Int))
+    nt = size(nodes, 2)*size(nodes, 3)
+    reserve = rank_plan_bytes(dims, nt, length(mask_idx), options)
+    batched = is_rank_batched(options)
+    if batched
+        pinned = rank_batch_host_bytes(nworker, length(mask_idx), nt)
+        (pinned > host_slack || 2pinned > Sys.free_memory()) && return f(nothing)
+    end
     devices = gpus[1:nworker]
     if any(gpu -> CUDA.device!(CUDA.free_memory, gpu) < 2reserve, devices)
         return f(nothing)
     end
     grids = Any[nothing for _ in devices]
+    plans = batched ? RankBatchPlans(grids, nothing) : grids
     preparation = Threads.@spawn begin
-        @sync for (i, gpu) in enumerate(devices)
-            Threads.@spawn CUDA.device!(gpu) do
-                plan = plan_nfft(CuArray, reshape(nodes, 3, :), dims; m=3, σ=1.25)
-                mask = CuArray(mask_idx)
-                try
-                    grids[i] = rank_pruned_workspace(plan, mask, options)
-                    CUDA.synchronize()
-                finally
-                    CUDA.unsafe_free!(mask)
+        @sync begin
+            if batched
+                Threads.@spawn CUDA.device!(first(devices)) do
+                    plans.pipeline = RankBatchPipeline(nworker, length(mask_idx), nt)
+                end
+            end
+            for (i, gpu) in enumerate(devices)
+                Threads.@spawn CUDA.device!(gpu) do
+                    plan = rank_worker_plan(reshape(nodes, 3, :), dims, batched)
+                    mask = nothing
+                    try
+                        mask = CuArray(mask_idx)
+                        grids[i] = batched ? prepare_highorder_batched_workspace(plan, nt, mask, dims, 4; options) :
+                            rank_pruned_workspace(plan, mask, options)
+                        CUDA.synchronize()
+                    finally
+                        batched && release_rank_batch_plan!(plan)
+                        isnothing(mask) || CUDA.unsafe_free!(mask)
+                    end
                 end
             end
         end
-        grids
+        plans
     end
+    completed = false
     try
         result = f(preparation)
         wait(preparation)
+        completed = true
         return result
     finally
         # Even a failed basis audit must join every plan task. A worker clears
         # its entry only after it takes ownership of the complete workspace.
         wait(preparation; throw=false)
-        for (i, gpu) in enumerate(devices)
-            isnothing(grids[i]) || CUDA.device!(gpu) do
-                close(grids[i])
+        release_rank_plans!(plans, devices; setup_failed=!completed)
+    end
+end
+
+
+# Unclaimed plans still belong to the constructor. Visit every device even
+# if a destructor fails, and preserve the original setup error on unwind.
+function release_rank_plans!(plans, devices; setup_failed=false)
+    failures = CompositeException()
+    for (i, gpu) in enumerate(devices)
+        grid = plans[i]
+        isnothing(grid) && continue
+        try
+            CUDA.device!(gpu) do
+                plans isa RankBatchPlans ? release_highorder_batched_cache!(grid) : close(grid)
             end
+        catch err
+            push!(failures, err)
         end
     end
+    if plans isa RankBatchPlans && !isnothing(plans.pipeline)
+        try
+            close(plans.pipeline)
+        catch err
+            push!(failures, err)
+        end
+    end
+    if !isempty(failures)
+        setup_failed || throw(failures)
+        @warn "Failed to release unused rank plans during setup" exception=failures
+    end
+    return nothing
 end
 
 
@@ -221,13 +307,19 @@ function rank_shared_operator(
     if !isempty(options)
         validate_highorder_normal_options(:standard, options, :rank)
         validate_rank_pruned(T, grid_size, nSam*nDyn, sample_batch_size)
+        if is_rank_batched(options)
+            primary_gpu == first(gpus) || throw(ArgumentError("coil_rank_batched uses the first GPU as primary"))
+            rank_worker_count(size(q,2), size(csm,2), length(gpus), options)
+        end
         ngrid = prod(grid_size)
         all(i -> 1 <= i <= ngrid, mask_idx) || throw(ArgumentError("mask index outside the image grid"))
     end
     backend = HighOrderNormalBackend(:rank, copy(gpus), verbose, nothing, nothing, sample_batch_size, primary_gpu)
     backend.options = options
     op = host_shared_operator(q, basis, csm, mask_idx, nodes, grid_size, L, backend)
-    if !isnothing(preparation)
+    if preparation isa Task && is_rank_batched(options) && basis isa PackedSpatialBasis
+        backend.operator = RankSharedNormalOp(op; pending=preparation)
+    elseif !isnothing(preparation)
         backend.operator = RankSharedNormalOp(op; grids=fetch(preparation))
     end
     return op
@@ -304,22 +396,90 @@ function release_rank_shared_worker!(shard, pipeline, i)
 end
 
 
-function RankSharedNormalOp(parent::HighOrderLowRankOp{T}; grids=nothing) where {T<:AbstractFloat}
+function rank_worker_plan(nodes, dims, batched)
+    batched || return plan_nfft(CuArray, nodes, dims; m=3, σ=1.25)
+    # Keep the temporary coordinate upload separate from the host master.
+    points = CuArray(nodes)
+    try
+        return plan_nfft(CuArray, points, dims; m=3, σ=1.25, gpu_method=:global_memory)
+    finally
+        CUDA.unsafe_free!(points)
+    end
+end
+
+# Only the pinned NonuniformFFTs extension knows the plan's buffer layout.
+release_rank_batch_plan!(plan) = nothing
+
+
+function rank_worker_factors(parent, ranks::UnitRange{Int})
+    basis = parent.basis isa PackedSpatialBasis ?
+        _packed_spatial_rank_copy(parent.basis, ranks, CuArray) :
+        CuArray(@view(parent.basis[:, ranks]))
+    q = nothing
+    try
+        nt = size(parent.q, 1)
+        q = CuMatrix{eltype(parent.q)}(undef, nt, length(ranks))
+        copyto!(q, 1, parent.q, 1+(first(ranks)-1)*nt, length(q))
+        return q, basis
+    catch
+        release_projection_storage!(q)
+        release_projection_storage!(basis)
+        rethrow()
+    end
+end
+
+# Q and Packed24 S are mode-major. A worker also needs four maps per coil batch.
+function rank_batch_upload_fits(parent, gpus, ranks, schedule)
+    nt, nv = size(parent.q, 1), parent.nVox
+    reserve = rank_plan_bytes(parent.grid_size, nt, nv, parent.normal_backend.options)
+    mode_bytes = 8 * big(nt) + 6 * big(nv) + 4 * cld(nv, 32)
+    return all(eachindex(gpus)) do i
+        groups = i == 1 ? length(schedule.batches) : length(schedule.batches[i-1])
+        required = reserve + mode_bytes * length(ranks[i]) + 32 * big(nv) * groups
+        CUDA.device!(CUDA.free_memory, gpus[i]) >= required
+    end
+end
+
+function stage_rank_batch(parent, ranks, schedule, i)
+    q, basis = rank_worker_factors(parent, ranks)
+    csm = nothing
+    try
+        csm = rank_batch_csm(parent.csm, schedule, i)
+        CUDA.synchronize()
+        return (; q, basis, csm)
+    catch
+        release_projection_storage!(q)
+        release_projection_storage!(basis)
+        release_projection_storage!(csm)
+        rethrow()
+    end
+end
+
+function RankSharedNormalOp(parent::HighOrderLowRankOp{T}; grids=nothing, pending=nothing) where {T<:AbstractFloat}
     backend = parent.normal_backend
     backend.distribution === :rank || throw(ArgumentError("expected rank distribution"))
-    nWorker = min(length(backend.gpus), size(parent.q, 2), parent.nCha)
+    batched = is_rank_batched(backend.options)
+    nrank = size(parent.q, 2)
+    nWorker = rank_worker_count(nrank, parent.nCha, length(backend.gpus), backend.options)
     gpus = backend.gpus[1:nWorker]
     primary_worker = findfirst(==(backend.primary_gpu), gpus)
-    schedule = haskey(backend.options, :schedule) ?
-        rank_shared_schedule(size(parent.q, 2), parent.nCha, nWorker, backend.options.schedule; primary_worker) : nothing
-    ranks = isnothing(schedule) ? rank_shared_ranges(size(parent.q, 2), nWorker; primary_worker) : schedule.ranks
+    if batched
+        schedule = rank_batch_schedule(nrank, parent.nCha, nWorker)
+        ranks = fill(1:nrank, nWorker)
+        ranks[1] = 1:maximum(schedule.shared)
+    else
+        schedule = haskey(backend.options, :schedule) ?
+            rank_shared_schedule(nrank, parent.nCha, nWorker, backend.options.schedule; primary_worker) : nothing
+        ranks = isnothing(schedule) ? rank_shared_ranges(nrank, nWorker; primary_worker) : schedule.ranks
+    end
     nPoint, nGrid = parent.nSam*parent.nDyn, prod(parent.grid_size)
-    # Scheduled workers stream only their active coils from the host master.
+    # Scheduled paths select their coils separately.
     channels = isnothing(schedule) ?
         rank_shared_channel_ranges(parent.nCha, ranks, parent.nVox, nPoint, nGrid; primary_worker) : fill(1:0, nWorker)
     batch = min(nPoint, backend.sample_batch_size)
     # Fused pad/crop operates directly on the oversampled plan buffer.
     workspace_grid = isempty(backend.options) ? nGrid : 0
+    workspace_batch = batched ? 0 : batch
     rows = 1:batch
     nodes = reshape(parent.nfft_traj, size(parent.nfft_traj, 1), nPoint)
     dims = lowrank_nfft_dims(parent.grid_size)
@@ -327,97 +487,150 @@ function RankSharedNormalOp(parent::HighOrderLowRankOp{T}; grids=nothing) where 
     shards_any = Vector{Any}(undef, nWorker)
     warn_if_insufficient_gpu_worker_threads(nWorker; operation=:rank_shared_operator)
     pipeline = nothing
+    staged = nothing
     try
         for gpu in gpus
             push!(workers, DistributedGPUWorker(gpu))
         end
-        # Allocate the pinned transfer window concurrently with factor upload and
-        # plan construction. Always join the allocator before handling a failure.
-        preparation = isnothing(schedule) ? nothing : Threads.@spawn CUDA.device!(backend.primary_gpu) do
-            RankSharedPipeline(schedule, parent.nVox, nPoint)
+        if !isnothing(pending)
+            # The audited factors are ready. Let the workers upload their own
+            # columns while the remaining point tables and FFT plans finish.
+            if !istaskdone(pending) && rank_batch_upload_fits(parent, gpus, ranks, schedule)
+                staged = Vector{Any}(undef, nWorker)
+                run_on_workers!(staged, workers; phase=:rank_batch_upload) do i
+                    stage_rank_batch(parent, ranks[i], schedule, i)
+                end
+            end
+            grids = fetch(pending)
+        end
+        # Take ownership only once worker startup has succeeded. Lazy setup
+        # allocates its own window alongside the factor uploads.
+        if grids isa RankBatchPlans
+            pipeline = grids.pipeline
+            grids.pipeline = nothing
+        end
+        preparation = if !isnothing(schedule) && isnothing(pipeline)
+            Threads.@spawn CUDA.device!(backend.primary_gpu) do
+                batched ? RankBatchPipeline(nWorker, parent.nVox, nPoint) :
+                    RankSharedPipeline(schedule, parent.nVox, nPoint)
+            end
         end
         try
             run_on_workers!(shards_any, workers; phase=:rank_shared_setup) do i
-                # The rank data are independent of the FFT plan. The upload task
-                # owns a separate CUDA stream and must finish before Q is permuted.
-                function factors()
-                    basis = parent.basis isa PackedSpatialBasis ?
-                        _packed_spatial_rank_copy(parent.basis, ranks[i], CuArray) :
-                        CuArray(@view(parent.basis[:, ranks[i]]))
-                    return CuArray(@view(parent.q[:, ranks[i]])), basis
+                with_worker_buffers() do own
+                    plan = nothing
+                    try
+                        # Upload on a separate stream. Join even if planning fails,
+                        # then transfer ownership before another allocation can fail.
+                        upload = isnothing(schedule) || !isnothing(staged) ? nothing : Threads.@spawn CUDA.device!(gpus[i]) do
+                            factors = rank_worker_factors(parent, ranks[i])
+                            try
+                                CUDA.synchronize()
+                            catch
+                                foreach(release_projection_storage!, factors)
+                                rethrow()
+                            end
+                            factors
+                        end
+                        local workspace, mask_local
+                        try
+                            plan = isnothing(grids) ? rank_worker_plan(@view(nodes[:, rows]), dims, batched) : nothing
+                            workspace = MultiGPUHighOrderNormalWorkspace{T}(
+                                own(CUDA.zeros(Complex{T}, workspace_grid)), own(CUDA.zeros(Complex{T}, workspace_grid)),
+                                (own(CuVector{Complex{T}}(undef, workspace_batch)) for _ in 1:3)...,
+                                own(CuVector{Complex{T}}(undef, parent.nVox)),
+                                own(CUDA.zeros(Complex{T}, parent.nVox)))
+                            mask_local = own(isnothing(grids) ? CuArray(parent.mask_idx) : CuVector{Int32}(undef, 0))
+                        finally
+                            if !isnothing(upload)
+                                wait(upload; throw=false)
+                                istaskfailed(upload) || foreach(own, fetch(upload))
+                            end
+                        end
+                        if isnothing(staged)
+                            q, basis = isnothing(upload) ? map(own, rank_worker_factors(parent, ranks[i])) : fetch(upload)
+                            csm = own(batched ? rank_batch_csm(parent.csm, schedule, i) : CuArray(@view(parent.csm[:, channels[i]])))
+                        else
+                            # The outer cleanup owns this slot until the shard is returned.
+                            (; q, basis, csm) = staged[i]
+                        end
+                        coil = own(CuVector{Complex{T}}(undef, batched ? 0 : parent.nVox))
+                        weights2 = own(CuVector{T}(undef, batch))
+                        sqrt_weights = own(CuVector{Complex{T}}(undef, isnothing(schedule) ? batch : 0))
+                        execution = if batched
+                            isnothing(grids) ? highorder_batched_workspace(plan, q, basis, csm, weights2,
+                                mask_local, dims, 4; options=backend.options) :
+                                bind_highorder_batched_workspace(grids[i], q, basis, csm, weights2)
+                        elseif !isnothing(grids)
+                            grids[i]
+                        elseif !isempty(backend.options)
+                            rank_pruned_workspace(plan, mask_local, backend.options)
+                        end
+                        P = isnothing(plan) ? AbstractNFFTPlan{T} : typeof(plan)
+                        shard = RankSharedShard{T,P,typeof(basis),typeof(execution)}(gpus[i], ranks[i], channels[i], q, basis,
+                            csm, coil, mask_local, weights2, sqrt_weights, batched ? nothing : plan,
+                            parent.grid_size, rows, workspace, execution, false)
+                        isnothing(grids) || (grids[i] = nothing)
+                        shard
+                    finally
+                        batched && !isnothing(plan) && release_rank_batch_plan!(plan)
+                    end
                 end
-                upload = isnothing(schedule) ? nothing : Threads.@spawn CUDA.device!(gpus[i]) do
-                    local_factors = factors()
-                    CUDA.synchronize()
-                    local_factors
-                end
-                local plan, workspace, mask_local
-                try
-                    plan = isnothing(grids) ? plan_nfft(CuArray, @view(nodes[:, rows]), dims; m=3, σ=1.25) : nothing
-                    workspace = MultiGPUHighOrderNormalWorkspace{T}(
-                        CUDA.zeros(Complex{T}, workspace_grid), CUDA.zeros(Complex{T}, workspace_grid),
-                        CuVector{Complex{T}}(undef, batch), CuVector{Complex{T}}(undef, batch),
-                        CuVector{Complex{T}}(undef, batch), CuVector{Complex{T}}(undef, parent.nVox),
-                        CUDA.zeros(Complex{T}, parent.nVox))
-                    mask_local = isnothing(grids) ? CuArray(parent.mask_idx) : CuVector{Int32}(undef, 0)
-                finally
-                    isnothing(upload) || wait(upload; throw=false)
-                end
-                q, basis = isnothing(upload) ? factors() : fetch(upload)
-                csm = CuArray(@view(parent.csm[:, channels[i]]))
-                coil = CuVector{Complex{T}}(undef, parent.nVox)
-                weights2 = CuVector{T}(undef, batch)
-                sqrt_weights = CuVector{Complex{T}}(undef, isnothing(schedule) ? batch : 0)
-                execution = if !isnothing(grids)
-                    grids[i]
-                elseif !isempty(backend.options)
-                    rank_pruned_workspace(plan, mask_local, backend.options)
-                end
-                P = isnothing(plan) ? AbstractNFFTPlan{T} : typeof(plan)
-                shard = RankSharedShard{T,P,typeof(basis),typeof(execution)}(gpus[i], ranks[i], channels[i], q, basis,
-                    csm, coil, mask_local, weights2, sqrt_weights, plan, parent.grid_size, rows, workspace, execution, false)
-                isnothing(grids) || (grids[i] = nothing)
-                shard
             end
-        finally
-            isnothing(preparation) || (pipeline = fetch(preparation))
+        catch
+            # A simultaneous pinned allocation failure must not hide the worker error.
+            if !isnothing(preparation)
+                wait(preparation; throw=false)
+                istaskfailed(preparation) || (pipeline = fetch(preparation))
+            end
+            rethrow()
         end
+        isnothing(preparation) || (pipeline = fetch(preparation))
         if !isnothing(pipeline)
             run_on_workers!(pipeline.workers, workers; phase=:rank_pipeline_setup) do i
                 shard = shards_any[i]
-                prepare_rank_fusion!(shard.execution, shard.q, shard.workspace)
+                # Batched kernels use Q in ADC order. The single-coil path
+                # permutes its columns to match the sorted point table.
+                batched || prepare_rank_fusion!(shard.execution, shard.q, shard.workspace)
                 # The fixed point table and the reshaped FFT buffer now own
                 # everything used by the scheduled path.
                 shard.nfftplan = nothing
-                worker = rank_coil_worker(shard, length(pipeline.partial[i]))
-                # The upload stream uses raw pointers to these stream-ordered allocations.
-                CUDA.synchronize()
-                if !isempty(shard.mask_idx)
-                    CUDA.unsafe_free!(shard.mask_idx)
-                    shard.mask_idx = CuVector{Int32}(undef, 0)
+                with_worker_buffers() do own
+                    worker = batched ? rank_batch_worker(shard, nWorker-1, i == 1, own) :
+                        rank_coil_worker(shard, length(pipeline.partial[i]), own)
+                    # The upload stream uses raw pointers to these stream-ordered allocations.
+                    CUDA.synchronize()
+                    if !isempty(shard.mask_idx)
+                        empty_mask = CuVector{Int32}(undef, 0)
+                        CUDA.unsafe_free!(shard.mask_idx)
+                        shard.mask_idx = empty_mask
+                    end
+                    worker
                 end
-                worker
             end
         end
         S = typeof(first(shards_any))
         shards = Vector{S}(shards_any)
         CUDA.device!(backend.primary_gpu)
-        # The masked input has reached the host before we collect the output.
-        primary_input = CuVector{Complex{T}}(undef, parent.nVox)
-        primary_sum = isnothing(schedule) ? similar(primary_input) : primary_input
-        state = RankSharedState(schedule, pipeline, workers, shards, backend.primary_gpu, parent.nVox, nGrid, nPoint,
-            parent.nCha, batch, nodes, isnothing(schedule) ? ones(T, nPoint) : T[], parent.csm, parent.mask_idx,
-            CuArray(parent.mask_idx), primary_input, primary_sum, Vector{Complex{T}}(undef, parent.nVox),
-            Vector{Complex{T}}(undef, isnothing(schedule) ? parent.nVox : 0),
-            Vector{Complex{T}}(undef, isnothing(schedule) ? batch : 0),
-            [Vector{Complex{T}}(undef, isnothing(schedule) ? batch : 0) for _ in 1:nWorker],
-            [Vector{Complex{T}}(undef, parent.nVox) for _ in 1:nWorker],
-            Vector{Nothing}(undef, nWorker), false)
-        product = (y, x) -> rank_shared_normal!(y, state, x)
-        empty_vector = CuVector{Complex{T}}(undef, 0)
-        backend.verbose && @info "Rank-sharded shared operator ready" gpus primary_gpu=backend.primary_gpu ranks channels batch nPoint nVox=parent.nVox
-        return RankSharedNormalOp(nGrid, nGrid, false, true, product, nothing, nothing,
-            0, 0, 0, empty_vector, empty_vector, state)
+        return with_worker_buffers() do own
+            # The masked input has reached the host before we collect the output.
+            primary_input = own(CuVector{Complex{T}}(undef, parent.nVox))
+            primary_sum = isnothing(schedule) ? own(similar(primary_input)) : primary_input
+            host_image(i) = batched ? pipeline.images[i] : Vector{Complex{T}}(undef, parent.nVox)
+            state = RankSharedState(schedule, pipeline, workers, shards, backend.primary_gpu, parent.nVox, nGrid, nPoint,
+                parent.nCha, batch, nodes, isnothing(schedule) ? ones(T, nPoint) : T[], parent.csm, parent.mask_idx,
+                own(CuArray(parent.mask_idx)), primary_input, primary_sum, host_image(1),
+                Vector{Complex{T}}(undef, isnothing(schedule) ? parent.nVox : 0),
+                Vector{Complex{T}}(undef, isnothing(schedule) ? batch : 0),
+                [Vector{Complex{T}}(undef, isnothing(schedule) ? batch : 0) for _ in 1:nWorker],
+                [host_image(i+1) for i in 1:nWorker],
+                Vector{Nothing}(undef, nWorker), false)
+            product = (y, x) -> rank_shared_normal!(y, state, x)
+            empty_vector = CuVector{Complex{T}}(undef, 0)
+            backend.verbose && @info "Rank-sharded shared operator ready" gpus primary_gpu=backend.primary_gpu ranks channels batch nPoint nVox=parent.nVox
+            RankSharedNormalOp(nGrid, nGrid, false, true, product, nothing, nothing,
+                0, 0, 0, empty_vector, empty_vector, state)
+        end
     catch
         if !isempty(workers)
             done = Vector{Nothing}(undef, length(workers))
@@ -427,17 +640,28 @@ function RankSharedNormalOp(parent::HighOrderLowRankOp{T}; grids=nothing) where 
                         release_rank_shared_worker!(shards_any[i], pipeline, i)
                     else
                         CUDA.device_synchronize(; blocking=true)
+                        # A completed shard owns its upload. Only unclaimed
+                        # slots need cleanup if planning or binding failed.
+                        if !isnothing(staged) && isassigned(staged, i)
+                            foreach(release_projection_storage!, staged[i])
+                        end
                     end
                     nothing
                 end
-            finally
-                try
-                    shutdown_distributed_workers!(workers)
-                finally
-                    isnothing(pipeline) || close(pipeline)
-                end
-                GC.gc(false)
+            catch cleanup_error
+                @warn "Failed to release incomplete rank workers" exception=(cleanup_error, catch_backtrace())
             end
+            try
+                shutdown_distributed_workers!(workers)
+            catch err
+                @warn "Failed to stop rank workers during setup" exception=(err, catch_backtrace())
+            end
+            try
+                isnothing(pipeline) || close(pipeline)
+            catch err
+                @warn "Failed to release the rank pipeline during setup" exception=(err, catch_backtrace())
+            end
+            GC.gc(false)
         end
         rethrow()
     end
@@ -647,6 +871,11 @@ function shared_image_output!(output, state)
     CUDA.device!(state.primary_gpu)
     if length(output) == state.nVox
         copyto!(output, total)
+        # A masked solve may switch streams between calls. Finish reading
+        # the pinned sum before the workers reuse it on the next product.
+        if state isa RankSharedState && state.pipeline isa RankBatchPipeline && output isa CUDA.AnyCuArray
+            CUDA.synchronize()
+        end
     elseif length(output) == state.nGrid
         fill!(output, zero(eltype(output)))
         if output isa CuArray

@@ -78,8 +78,15 @@ function _packed_spatial_to_backend(S::PackedSpatialBasis{T}, array_type::Type{<
     array_type in (Array, CuArray) || throw(ArgumentError("packed backend must be Array or CuArray"))
     # copy guarantees ownership even when the requested backend is unchanged.
     payload = S.payload isa array_type ? copy(S.payload) : array_type(S.payload)
-    scales = S.scales isa array_type ? copy(S.scales) : array_type(S.scales)
-    return PackedSpatialBasis{T}(payload, scales, S.nvox, S.rank)
+    scales = nothing
+    try
+        scales = S.scales isa array_type ? copy(S.scales) : array_type(S.scales)
+        return PackedSpatialBasis{T}(payload, scales, S.nvox, S.rank)
+    catch
+        payload isa CuArray && CUDA.unsafe_free!(payload)
+        scales isa CuArray && CUDA.unsafe_free!(scales)
+        rethrow()
+    end
 end
 
 """Borrow resident storage using separate CUDA array handles without copying it."""
@@ -99,14 +106,26 @@ Base.copy(S::PackedSpatialBasis) = _packed_spatial_to_backend(S, S.payload isa C
 
 function _packed_spatial_rank_copy(S::PackedSpatialBasis{T}, ranks,
     array_type::Type{<:AbstractArray}=S.payload isa CuArray ? CuArray : Array) where T
-    selected = ranks isa Colon ? collect(1:S.rank) : Int.(collect(ranks))
+    selected = ranks isa Colon ? (1:S.rank) : ranks isa UnitRange{Int} ? ranks : Int.(collect(ranks))
     all(r -> 1 <= r <= S.rank, selected) || throw(BoundsError(S, (:, selected)))
-    # Retain compressed storage when copying a host basis to an encoding shard.
     result = _packed_spatial_allocate(T, S.nvox, length(selected), array_type)
     nblocks = cld(S.nvox, 32)
-    for (column, rank) in enumerate(selected)
-        copyto!(result.payload, (column-1)*6S.nvox+1, S.payload, (rank-1)*6S.nvox+1, 6S.nvox)
-        copyto!(result.scales, (column-1)*nblocks+1, S.scales, (rank-1)*nblocks+1, nblocks)
+    try
+        # Each mode starts a new scale group, even after a partial block.
+        # A contiguous shard therefore needs just two transfers.
+        if selected isa UnitRange && !isempty(selected)
+            offset = first(selected)-1
+            copyto!(result.payload, 1, S.payload, offset*6S.nvox+1, length(result.payload))
+            copyto!(result.scales, 1, S.scales, offset*nblocks+1, length(result.scales))
+        else
+            for (column, rank) in enumerate(selected)
+                copyto!(result.payload, (column-1)*6S.nvox+1, S.payload, (rank-1)*6S.nvox+1, 6S.nvox)
+                copyto!(result.scales, (column-1)*nblocks+1, S.scales, (rank-1)*nblocks+1, nblocks)
+            end
+        end
+    catch
+        _packed_spatial_release!(result)
+        rethrow()
     end
     return result
 end

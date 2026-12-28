@@ -25,13 +25,14 @@ end
 const _dual_region_pinned_array! = allocate_pinned_array!
 
 """
-    free_pinned_buffers!(buffers)
+    free_pinned_buffers!(buffers; setup_failed=false)
 
 Release the raw host allocations and clear `buffers`. These allocations
 have no finalizer. Attempt every release before reporting any CUDA errors
-in a `CompositeException`. All borrowed arrays become invalid.
+in a `CompositeException`. During setup, log cleanup failures so the
+original allocation error reaches the caller. All borrowed arrays become invalid.
 """
-function free_pinned_buffers!(buffers)
+function free_pinned_buffers!(buffers; setup_failed=false)
     failures = CompositeException()
     for buffer in buffers
         try
@@ -41,6 +42,33 @@ function free_pinned_buffers!(buffers)
         end
     end
     empty!(buffers)
-    isempty(failures) || throw(failures)
+    if !isempty(failures)
+        setup_failed || throw(failures)
+        @warn "Failed to release pinned host buffers during setup" exception=failures
+    end
     return nothing
+end
+
+# Record each allocation until the completed worker takes ownership. On a
+# setup error, queued copies must finish before their buffers can be freed.
+function with_worker_buffers(f)
+    buffers = Union{CuArray,PackedSpatialBasis}[]
+    own(a) = (push!(buffers, a); a)
+    try
+        return f(own)
+    catch
+        try
+            CUDA.device_synchronize(; blocking=true)
+        catch err
+            @warn "Failed to synchronize a worker during setup cleanup" exception=(err, catch_backtrace())
+        end
+        for buffer in Iterators.reverse(buffers)
+            try
+                release_projection_storage!(buffer)
+            catch err
+                @warn "Failed to release a worker buffer during setup" exception=(err, catch_backtrace())
+            end
+        end
+        rethrow()
+    end
 end

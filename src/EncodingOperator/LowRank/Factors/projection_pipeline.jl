@@ -1,5 +1,5 @@
-# For primary-GPU assembly, each worker projects a whole packed shard.
-# Remote workers return their results through pinned host memory.
+# Host assembly writes disjoint row ranges of Q or S. For primary-GPU
+# assembly, remote workers copy their packed shards to pinned host buffers.
 function project_full_shard!(part, host_input, P, Acal, co, shard, gpu, plan, worker_hook, check_budget)
     CUDA.device!(gpu) do
         remote_input = scratch = local_S = nothing
@@ -11,23 +11,31 @@ function project_full_shard!(part, host_input, P, Acal, co, shard, gpu, plan, wo
                 remote_input = CuArray(host_input)
                 input = remote_input
             end
-            local_S = part.payload isa CuArray ? part :
-                _packed_spatial_allocate(Float32, length(shard), size(co, 2), CuArray)
+            local_S = part isa PackedSpatialBasis && part.payload isa CuArray ? part :
+                allocate_projection_storage(length(shard), size(co, 2), plan.storage, CuArray)
             scratch = projection_workspace(input, Acal, co, plan.chunk_size)
             isnothing(worker_hook) || worker_hook(gpu, shard)
             for lo in 1:plan.chunk_size:length(shard)
                 isnothing(check_budget) || check_budget()
                 rows = lo:min(lo+plan.chunk_size-1, length(shard))
                 tile = project_tile!(scratch, view(input, rows, :))
-                _packed_spatial_encode_tile!(local_S, tile, lo)
+                if plan.storage === :dense
+                    @views local_S[rows, :] .= tile
+                else
+                    _packed_spatial_encode_tile!(local_S, tile, lo)
+                end
             end
-            if part !== local_S
+            if plan.storage === :dense
+                copy_projection_rows!(part, local_S, length(shard), first(shard))
+            elseif plan.assembly === :host_shards
+                _packed_spatial_copy_tile!(part, local_S, first(shard))
+            elseif part !== local_S
                 copyto!(part.payload, local_S.payload)
                 copyto!(part.scales, local_S.scales)
             end
         finally
-            # Finish the worker's writes even on error. The coordinator owns
-            # part, so only remote workers free a separate device copy.
+            # Finish writes before releasing the worker's storage. The
+            # coordinator retains the destination, including on failure.
             try
                 CUDA.synchronize()
             finally
@@ -107,6 +115,31 @@ function project_full_shards!(target, P, calibrations, coefficients, plan, worke
         end
         return true
     end
+end
+
+"""
+    _weighted_cur_shard_plan(plan, P, rank)
+
+Check each GPU for its feature rows and rounded Q or packed S shard in
+addition to the tile workspace. Concurrent uploads can hold a host copy
+of every feature row. Return `nothing` to keep the bounded transfer path.
+"""
+function _weighted_cur_shard_plan(plan, P, rank)
+    plan.assembly === :host_tiled && length(plan.gpus) > 1 && P isa Matrix{Float32} || return nothing
+    host = big(plan.host_peak_estimate) + sizeof(P)
+    host <= plan.host_budget_bytes || return nothing
+    primary = 0
+    for (i, shard) in enumerate(plan.shards)
+        n = length(shard)
+        device = plan.primary_peak_estimate + big(n)*size(P, 2)*sizeof(eltype(P)) +
+            projection_storage_bytes(n, rank, plan.storage)
+        device <= plan.device_budget_bytes[i] || return nothing
+        if i == 1
+            device <= plan.primary_budget_bytes || return nothing
+            primary = Int(device)
+        end
+    end
+    return merge(plan, (; assembly=:host_shards, host_peak_estimate=Int(host), primary_peak_estimate=primary))
 end
 
 # Stage several complete projection tiles per transfer. The last segment of

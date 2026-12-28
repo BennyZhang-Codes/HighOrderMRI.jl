@@ -91,6 +91,9 @@ end
             @testset "native index limits before allocation" begin
                 plan = (data=(us=(zeros(ComplexF32, 1, 1, 1),),),)
                 chunks = zeros(Int32, 0, 4)
+                @test_throws DimensionMismatch extension.pruned_batched_plan(plan,
+                    ones(Int32, 1, 3), nothing, Int32[1], chunks, Int32[], (1, 1, 1), options, Val(2);
+                    origins=UInt16[])
                 nt = Int(typemax(Int32))÷18+1
                 @test_throws ArgumentError extension.pruned_batched_plan(plan,
                     reshape(1:3nt, nt, 3), nothing, Int32[], chunks, Int32[], (1, 1, 1), options, Val(2))

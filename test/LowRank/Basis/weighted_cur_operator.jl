@@ -4,6 +4,37 @@ function weighted_cur_test_settings(data)
         rsvd_chunk=43)
 end
 
+@testset "Weighted CUR masked host inputs" begin
+    H = HighOrderMRI
+    rng = Xoshiro(4319)
+    # The last case crosses both the 65,536-voxel and 16,384-sample block boundaries.
+    for (dims, ns, nterm, recon_terms) in (((8, 9, 1), 7, 9, "001"), ((9, 8, 7), 11, 9, "111"),
+            ((9, 8, 1), 13, 16, "1101"), ((43, 42, 40), 8193, 16, "1111"))
+        grid = Grid(dims..., 0.0008f0, 0.0013f0, 0.0009f0)
+        mask = trues(dims)
+        mask[1:13:end] .= false
+        idx = Int32.(findall(vec(mask)))
+        k = randn(rng, Float32, nterm, ns, 2)
+        nominal = randn(rng, Float32, 3, ns, 2)
+        times = rand(rng, Float32, ns, 2)
+        fieldmap = randn(rng, Float32, dims)
+        csm = randn(rng, ComplexF32, dims..., 3)
+        terms = H.lowrank_geometry(grid, nterm).residual_term_range
+        ref = H.lowrank_inputs(grid, k, times, nominal, mask, csm, fieldmap, terms;
+            recon_terms, concomitant=nothing)
+        a, p = H.lowrank_phase_matrices(ref.times_host, ref.fieldmap_host, ref.bf_err_host, ref.kspha_err_host)
+
+        prepared = H.prep_kspha(k, nominal, nterm; recon_terms)
+        inputs = (grid.x, grid.y, grid.z, prepared, times, fieldmap, idx, csm)
+        original = map(copy, inputs)
+        A, P = H.weighted_cur_phase_matrices(grid, prepared, times, fieldmap, idx, terms)
+        @test A == a
+        @test P == p
+        @test H.masked_coil_maps(csm, idx) == ref.csm_host
+        @test inputs == original
+    end
+end
+
 @testset "Rounded Weighted CUR public operator" begin
     for nz in (1, 5, 8)
         data = joint_operator_test_problem(nz)

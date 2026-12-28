@@ -77,6 +77,41 @@ function lowrank_phase_matrices(
 end
 
 """
+    weighted_cur_phase_matrices(grid, kspha, times, fieldmap, mask_idx, terms)
+
+Fill the residual features directly in masked voxel and readout order.
+For spherical harmonics alone, each block needs only the columns in
+`terms`. The first columns of `A` and `P` pair time with off-resonance.
+"""
+function weighted_cur_phase_matrices(
+    grid :: Grid{T},
+    kspha,
+    times,
+    fieldmap,
+    mask_idx,
+    terms,
+    ) where T
+    nPoint, nVox = length(times), length(mask_idx)
+    P = Matrix{T}(undef, nVox, length(terms)+1)
+    Threads.@threads :dynamic for first in 1:65536:nVox
+        rows = first:min(first+65535, nVox)
+        idx = @view mask_idx[rows]
+        P[rows, 1] .= fieldmap[idx]
+        P[rows, 2:end] .= basisfunc_spha(grid.x[idx], grid.y[idx], grid.z[idx], terms)
+    end
+
+    A = Matrix{T}(undef, nPoint, length(terms)+1)
+    A[:, 1] .= vec(times)
+    k = reshape(kspha, size(kspha, 1), :)
+    Threads.@threads :dynamic for first in 1:16384:nPoint
+        for i in first:min(first+16383, nPoint), (j, term) in enumerate(terms)
+            A[i, j+1] = k[term, i]
+        end
+    end
+    return A, P
+end
+
+"""
     incremental_phase_matrices(times, fieldmap, bf, coefficients)
 
 Return the time and space matrices for sampled Incremental Shared.

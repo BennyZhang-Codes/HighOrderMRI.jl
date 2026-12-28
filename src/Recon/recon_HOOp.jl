@@ -96,7 +96,7 @@ Scheduled rank execution and the local-channel CPU data path require a zero star
 
 For CUDA low-rank reconstruction and resident explicit backends, pass data
 and weights as CUDA arrays on the primary GPU to match the solver's CUDA
-storage. With `channel_storage=:local` or an explicit pruned rank schedule,
+storage. With `channel_storage=:local` or a pruned rank schedule,
 CGNR with `NoNormalization()` also accepts a CPU data matrix and raw weights.
 Workers form the weighted right-hand side using the normal operator's
 `abs2(weight)` on each sample. Scheduled rank workers use the same host

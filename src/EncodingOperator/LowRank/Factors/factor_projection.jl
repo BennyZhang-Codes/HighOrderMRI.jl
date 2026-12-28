@@ -183,6 +183,8 @@ holds the result if its budget covers the factor, calibration and scratch
 space. Otherwise the workers assemble the factor on the host. Shards and
 tiles start on 32-row scale block boundaries. When memory permits, remote
 GPUs send whole packed shards to the first GPU via pinned host memory.
+With `resident_shards=true` and host assembly, each GPU can accumulate
+its rounded factor rows before copying them back, one column at a time.
 """
 function project_factors(
     P,
@@ -200,6 +202,7 @@ function project_factors(
     check_budget                    = nothing,
     reuse_dense_workspace :: Bool   = false,
     pipeline_packed       :: Bool   = false,
+    resident_shards       :: Bool   = false,
     )
     size(P, 2) == size(Acal, 2) && size(Acal, 1) == size(co, 1) ||
         throw(DimensionMismatch("spatial projection feature/calibration dimensions"))
@@ -238,12 +241,20 @@ function project_factors(
             coefficients = [on_device(co, gpu) ? co : host_co for gpu in plan.gpus]
             full_shards = project_full_shards!(target, P, calibrations, coefficients, plan, worker_hook, check_budget)
         end
-        segments = pipeline_packed && !isnothing(host_Acal) && !isnothing(host_co) ?
+        host_inputs = !isnothing(host_Acal) && !isnothing(host_co)
+        resident = resident_shards && host_inputs ? _weighted_cur_shard_plan(plan, P, size(co, 2)) : nothing
+        if !isnothing(resident)
+            @sync for (gpu, shard) in zip(plan.gpus, plan.shards)
+                Threads.@spawn project_full_shard!(target, projection_input(P, shard), P,
+                    host_Acal, host_co, shard, gpu, resident, worker_hook, check_budget)
+            end
+        end
+        segments = isnothing(resident) && pipeline_packed && host_inputs ?
             _weighted_cur_segment_plan(plan, P, size(co, 2)) : nothing
         staged = !isnothing(segments) && _weighted_cur_segments!(target, P, host_Acal, host_co,
             segments, worker_hook, check_budget)
-        allocation = staged ? segments : plan
-        if !isempty(plan.gpus) && !full_shards && !staged
+        allocation = staged ? segments : something(resident, plan)
+        if !isempty(plan.gpus) && !full_shards && !staged && isnothing(resident)
             # @sync waits for every worker even when one fails, before the
             # coordinator releases the shared target or restores its device.
             @sync for (gpu, shard) in zip(plan.gpus, plan.shards)
@@ -264,7 +275,8 @@ function project_factors(
         completed = true
         return (; S=target, spatial_block, diagnostics=(;
             storage, element_type=:ComplexF32, projection_backend=isempty(plan.gpus) ? :cpu : :cuda,
-            assembly=staged ? :host_segments : plan.assembly, full_shards, residency=isnothing(primary_gpu) ? :host : :gpu,
+            assembly=staged ? :host_segments : allocation.assembly, full_shards,
+            shard_resident=!isnothing(resident), residency=isnothing(primary_gpu) ? :host : :gpu,
             primary_gpu, gpus=plan.gpus, shard_ranges=plan.shards,
             bytes=plan.output_bytes, scratch_rows=plan.chunk_size,
             device_available_bytes=plan.device_available_bytes,

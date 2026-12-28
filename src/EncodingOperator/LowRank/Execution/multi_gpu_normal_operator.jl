@@ -555,25 +555,22 @@ function release_multi_gpu_normal_shard!(shard::MultiGPUHighOrderNormalShard)
     # the worker that owns the CUDA context. Its internal allocations are
     # collected once, after every worker has stopped.
     shard.nfftplan = nothing
-    shard.batched_workspace === nothing || release_highorder_batched_workspace!(shard.batched_workspace)
-    shard.batched_workspace = nothing
-    shard.readout_cache === nothing || release_per_readout_cache!(shard.readout_cache)
-    empty!(shard.readout_plans)
+    try
+        shard.batched_workspace === nothing || release_highorder_batched_workspace!(shard.batched_workspace)
+    finally
+        shard.batched_workspace = nothing
+        shard.readout_cache === nothing || release_per_readout_cache!(shard.readout_cache)
+        empty!(shard.readout_plans)
 
-    CUDA.unsafe_free!(shard.q)
-    release_highorder_spatial_basis!(shard.basis)
-    CUDA.unsafe_free!(shard.csm)
-    CUDA.unsafe_free!(shard.weights2)
-    CUDA.unsafe_free!(shard.mask_idx)
-
-    workspace = shard.workspace
-    CUDA.unsafe_free!(workspace.grid_forward)
-    CUDA.unsafe_free!(workspace.grid_adjoint)
-    CUDA.unsafe_free!(workspace.k_signal)
-    CUDA.unsafe_free!(workspace.k_channel)
-    CUDA.unsafe_free!(workspace.k_weighted)
-    CUDA.unsafe_free!(workspace.x_input)
-    CUDA.unsafe_free!(workspace.x_output)
+        CUDA.unsafe_free!(shard.q)
+        release_highorder_spatial_basis!(shard.basis)
+        CUDA.unsafe_free!(shard.csm)
+        CUDA.unsafe_free!(shard.weights2)
+        CUDA.unsafe_free!(shard.mask_idx)
+        for field in fieldnames(typeof(shard.workspace))
+            CUDA.unsafe_free!(getproperty(shard.workspace, field))
+        end
+    end
 
     # Do not call GC.gc or CUDA.reclaim from persistent GPU workers. Julia's
     # GC is process-wide, while reclaim performs a device-wide memory-pool
@@ -827,7 +824,8 @@ function MultiGPUHighOrderNormalOp(
                     if isassigned(shards_any, i) && shards_any[i] isa MultiGPUHighOrderNormalShard
                         release_multi_gpu_normal_shard!(shards_any[i])
                     elseif local_channels && isassigned(prepared, i)
-                        close(prepared[i].cache.execution)
+                        release_highorder_batched_cache!(prepared[i].cache; setup_failed=true)
+                        CUDA.unsafe_free!(prepared[i].mask_idx)
                     else
                         # A failure can occur after a plan was allocated but
                         # before the shard was returned to the caller. Wait for

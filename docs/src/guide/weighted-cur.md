@@ -70,12 +70,23 @@ julia --project=. demo/WeightedCUR.jl cpu 0 0.0
 
 CUDA device IDs start at zero and follow the order of devices visible to
 Julia. When calling the constructor directly, use `arrayType=CuArray`.
-Set `normal_distribution=:rank` to distribute work by rank or `:channel`
-to distribute it by coil. Rank sharding keeps a master copy of the factors
-in host memory. Standard single-GPU and channel-sharded execution keep the
-shared factors on each participating GPU. The optional batched backend has
-the same 3D, `Float32` and library requirements as the other shared-basis
-policies. See [Multi-GPU execution](/guide/multi-gpu).
+With [Pruned VkFFT](/guide/accelerated-nufft#rank-workers), standard multi-GPU
+execution distributes work across coils and modes by default.
+Set `normal_distribution=:rank` without a schedule to split by rank.
+To split by coil with Pruned VkFFT, set `normal_distribution=:channel` and
+`normal_method=:batched`, and omit `schedule` from `normal_options`.
+Both Pruned VkFFT paths require 3D `Float32` shared factors and the
+[native libraries](/guide/accelerated-nufft#build-the-native-resources).
+Rank sharding keeps a master copy of the factors in host memory. With a
+[coil split](/guide/accelerated-nufft#coil-batches), each participating
+GPU holds the complete shared factors.
+
+With the [four-coil schedule](/guide/multi-gpu#pruned-fft-on-rank-workers),
+fixed-rank Packed24 construction can return complete factor shards to the
+host. The report fields `deployment.temporal.shard_resident` and
+`deployment.spatial.shard_resident` indicate whether each projection used
+this path. In either case, the fit uses the rounded temporal rows and the
+audit reads the stored spatial factor.
 
 ## Choose an ROI
 

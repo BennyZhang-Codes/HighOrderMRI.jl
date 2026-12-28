@@ -70,7 +70,7 @@ op = HighOrderLowRankOp(grid, kspha, times;
     fieldmap, csm, mask,
     arrayType=Array,
     method=:incremental_shared,
-    normal_distribution=:single,
+    normal_distribution=:auto,
     L_rank=4,
     rsvd_oversample=4,
     rsvd_seed=1234,
@@ -173,12 +173,13 @@ partition by themselves.
 ## Choose setup and reconstruction execution separately
 
 `rsvd_distribution` controls factor construction. `normal_distribution` controls
-operator execution during iterative reconstruction; its default is `:single`.
+operator execution during iterative reconstruction. Its default is `:auto`.
 Rank execution and local coil storage also distribute standalone forward
 and adjoint products.
 
 | `normal_distribution` | Work and persistent storage |
 |:--|:--|
+| `:auto` | With multiple GPUs, `normal_method=:standard` and `normal_options.fft=:vkfft_pruned`, select `:rank` with `schedule=:coil_rank` unless a schedule is specified. Otherwise select `:single`. |
 | `:single` | CPU with `arrayType=Array`, or the primary GPU with `CuArray`. |
 | `:channel` | Coil groups. In the shared layout every worker retains all factors. The primary GPU keeps all coil maps unless you use [local coil storage](/guide/multi-gpu#local-coil-storage). |
 | `:rank` | Distribute shared factor columns. Keep the complete factors and coil maps in host RAM. |
@@ -212,7 +213,7 @@ provide another `backend` value. Loading the extension alone leaves
 | `method` | Build Per-readout, Incremental Shared or Direct Shared factors. | `:incremental_shared` |
 | `strategy` | Select Direct Shared's Per-readout or Global strategy. | `nothing`, selecting Per-readout for Direct Shared |
 | `policy` | Select `nothing`, `:dual_region`, or [`:weighted_cur`](/guide/weighted-cur) under Direct Shared Global. | `nothing` |
-| `normal_distribution` | Assign the reconstruction work to devices. | `:single` |
+| `normal_distribution` | Assign the reconstruction work to devices. | `:auto` |
 | `normal_method` | Evaluate completed factors with standard or batched kernels. | `:standard` |
 | `AbstractNFFTs.set_active_backend!` | Choose the NUFFT library. | Existing active backend. |
 
@@ -236,9 +237,9 @@ Then pass `normal_method=:batched, normal_coil_batch_size=8` to
 `HighOrderLowRankOp`. Coil batches 2, 4 and 8 are supported, including a partial
 last batch. Larger batches use more memory. `normal_distribution=:single`
 uses one GPU; `:channel` retains the existing multi-GPU coil partition.
-CPU, 2D, Float64, independent-readout and rank-sharded evaluation do not
-support coil batching. Explicitly requesting an unsupported batched
-configuration throws an error.
+Other configurations reject `normal_method=:batched`. For rank sharding,
+keep `normal_method=:standard` and select the
+[four-coil rank schedule](/guide/accelerated-nufft#four-coil-rank-workers).
 
 The extension is version-bound to the tested NonuniformFFTs 0.9.6 internals.
 It does not change the selected backend globally, trajectory nodes, logical
@@ -311,20 +312,27 @@ keeps the original batched gather. The additional point table stores two
 indices and 18 Float32 values per ADC plus tile descriptors per worker.
 See [local coil storage](/guide/multi-gpu#local-coil-storage).
 
-With `normal_distribution=:rank` and `normal_method=:standard`, pass the same
-three resource settings (`fft`, `native_ptx`, `vkfft_library`) and omit
-`coefficient_cache_bytes`. Rebuild older PTX files to include both rank kernels.
-The default rank partition runs one coil at a time. Pruning requires a full ADC batch, a 3D Float32
+For the default rank schedule on multiple GPUs, pass the same three resource
+settings (`fft`, `native_ptx`, `vkfft_library`) and omit `coefficient_cache_bytes`.
+The default `:auto` distribution selects the [coil and rank schedule](/guide/multi-gpu#pruned-fft-on-rank-workers).
+This schedule requires a full ADC batch, a 3D Float32
 NonuniformFFTs 0.9.6 CUDA plan with half-support 3, 13–32766 oversampled
 points per axis and [32-bit grid and table offsets](/guide/accelerated-nufft#rank-workers).
-With the default partition, the first forward, adjoint or
-normal operation initializes the workers.
+Explicitly setting `normal_distribution=:rank` without a schedule keeps the
+original partition. It processes one coil at a time and initializes workers
+on the first forward, adjoint or normal operation.
 
 The optional `normal_options.schedule` selects `:balanced` for disjoint rank
 blocks, `:coil_rank` to limit the workers per coil, or `:coil_rank_compact`
 to limit replication. All three require PTX with fused time-factor kernels
-and stream up to four coils at a time. Omitting `schedule` keeps the original
-partition and kernels.
+and stream up to four coils at a time. Rebuild older PTX files if needed.
+
+Set `schedule=:coil_rank_batched` and a positive `coefficient_cache_bytes`
+inside `normal_options` to process groups of four coils with rank sharing.
+Keep `normal_method=:standard`. The group size is fixed at four regardless
+of `normal_coil_batch_size`. This schedule requires a multiple of four coils,
+at least two modes, and enough cache space on each GPU for the entire
+scatter coefficient table. See [four-coil rank workers](/guide/accelerated-nufft#four-coil-rank-workers).
 
 With a schedule, fixed-rank Weighted CUR and Packed24 storage, worker setup
 can overlap basis construction. Include the constructor when timing setup
@@ -344,8 +352,9 @@ $$
 The implementation combines forward samples across rank workers before applying
 the weights and adjoint. Summing only $A_g^H W^H W A_g$ would omit the cross-rank
 terms. The host combines the partial signals from the workers assigned to
-that coil. In the default partition every worker participates. Explicit
-schedules stream the required coil maps from the host master.
+that coil. In the original rank partition every worker participates. With
+`:coil_rank_batched`, workers store their assigned maps locally and exchange
+signals only for shared groups during a normal product.
 
 ### Sample batching and data placement
 
@@ -366,10 +375,11 @@ Rank distribution and [local coil storage](/guide/multi-gpu#local-coil-storage)
 keep `op.q`, `op.basis` and `op.csm` on the host and solver vectors on the
 primary GPU. In both modes `op * x` returns a host vector. Use `mul!` for a
 preallocated GPU output. Supply raw weights and data on the primary GPU for
-CUDA reconstruction. With local coil storage or an explicit pruned rank
+CUDA reconstruction. With local coil storage or a pruned rank
 schedule, [`recon_HOOp`](/reference/recon-hoop) also accepts a CPU data matrix
 and raw weight vector for CGNR with `NoNormalization()`. This CGNR path
-requires a zero start with an explicit rank schedule. It returns a CPU image.
+requires a zero start with any rank schedule, including the automatic one.
+It returns a CPU image.
 
 ## Release owned resources
 

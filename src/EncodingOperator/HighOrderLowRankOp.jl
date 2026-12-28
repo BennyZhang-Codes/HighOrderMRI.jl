@@ -225,6 +225,7 @@ include("LowRank/Execution/multi_gpu_normal_operator.jl")
 include("LowRank/Execution/normal_operator.jl")
 include("LowRank/Execution/rank_shared_schedule.jl")
 include("LowRank/Execution/rank_shared_pipeline.jl")
+include("LowRank/Execution/rank_batch_pipeline.jl")
 include("LowRank/Execution/rank_sharded_shared.jl")
 include("LowRank/Execution/channel_sharded_shared.jl")
 
@@ -309,7 +310,7 @@ end
     joint_samples     :: Int                       = 512                                     ,
     joint_roi_tol     :: Union{Nothing,T}          = nothing                                 ,
     joint_basis_report:: Union{Nothing,Ref}        = nothing                                 ,
-    normal_distribution:: Symbol                   = :single                                 ,
+    normal_distribution:: Symbol                   = :auto                                   ,
     normal_method     :: Symbol                    = :standard                               ,
     normal_coil_batch_size :: Int                  = 8                                       ,
     normal_options    :: NamedTuple                = (;)                                     ,
@@ -504,7 +505,12 @@ contains unique zero-based CUDA-visible IDs; it must be nonempty.
 has no separate `primary_gpu` keyword. Request at least two IDs for
 `:channel`, `:readout`, or `:rank`, all of which require CUDA:
 
-- `normal_distribution=:single` is the default CPU or primary-GPU path.
+- `normal_distribution=:auto` (default) selects `:rank` with `schedule=:coil_rank`
+  for multiple GPUs with `normal_method=:standard` and `normal_options.fft=:vkfft_pruned`.
+  This requires a supported 3D Float32 shared basis, a full ADC batch and the
+  native kernels. An explicit schedule takes precedence. Otherwise `:auto`
+  selects `:single`. A scheduled CGNR solve requires a zero initial image.
+- `:single` uses the CPU or the primary GPU.
 - `:channel` divides coils, retaining complete shared factors on each active
   worker. Independent factors can instead use the selected per-readout
   storage scheme. This mode does not partition shared-rank columns.
@@ -515,25 +521,31 @@ has no separate `primary_gpu` keyword. Request at least two IDs for
   retaining complete host master factors. It requires shared layout and
   either voxel-distributed ordinary rSVD with Gram finalization or adaptive
   global-H setup. At most
-  `min(length(gpus),shared_rank,nCha)` workers are used. For each coil and
-  sample batch, partial forward signals are copied to host buffers, summed,
-  and broadcast to the workers before weighting and the adjoint. This retains
+  `min(length(gpus),shared_rank,nCha)` workers are used. For coils split across
+  workers, the host sums partial forward signals and broadcasts the result to
+  those workers before weighting and the adjoint. This retains
   the cross-rank terms of `Aᴴ Wᴴ W A`. Image contributions are also summed
   through host buffers. For the full-batch pruned rank path, optional
   `normal_options.schedule` accepts `:balanced` (disjoint columns),
-  `:coil_rank` (fewer participating devices per coil) or `:coil_rank_compact`
-  (fewer copies of the factors). Without this option the original rank
-  partition is used. Channel/readout normal products likewise stage
+  `:coil_rank` (fewer participating devices per coil), `:coil_rank_compact`
+  (fewer copies of the factors) or `:coil_rank_batched` (four coils per FFT).
+  With `:coil_rank_batched`, each secondary GPU shares its first four-coil
+  batch with the primary GPU and processes any remaining batches locally.
+  This schedule uses at most `nCha÷4+1` workers and needs at least two modes,
+  a multiple of four coils and sufficient `coefficient_cache_bytes` per GPU.
+  Specify `normal_distribution=:rank` without
+  a schedule to keep the original partition. Channel/readout normal products stage
   image broadcasts and reductions through the host.
 
 By default, channel/readout workers initialize on the first normal request.
 Selected adjoint paths reuse them afterward. A standalone forward uses the
 parent's single-device path. Rank mode and `channel_storage=:local` initialize
-workers on the first forward, adjoint or normal request. With an explicit
+workers on the first forward, adjoint or normal request. With a
 pruned rank schedule, fixed-rank Packed24 W-CUR can prepare the FFT grids
 during basis construction and deploy the workers after the basis audit.
-An explicit `max_memory_bytes` or insufficient free device memory keeps
-initialization lazy.
+The four-coil schedule also prepares pinned transfer buffers and charges
+them to the host budget. An explicit `max_memory_bytes` or insufficient
+free memory keeps initialization lazy.
 Allow at least one Julia default thread per active
 GPU worker, and a coordinator thread where possible.
 
@@ -545,7 +557,7 @@ factors, coil maps, image/NFFT grids, solver vectors, complete input/output
 data, or setup allocations. Smaller batches repeat transforms and transfers.
 
 For rank sharding, setting `normal_sample_batch_size=nSam*nDyn` uses one batch.
-To use the experimental single-volume pruned FFT on each rank worker, also pass
+To use the experimental pruned FFT on each rank worker, also pass
 `normal_options=(fft=:vkfft_pruned, native_ptx=..., vkfft_library=...)` with
 `normal_method=:standard`. This requires a full batch, the NonuniformFFTs 0.9.6
 CUDA backend and 3D Float32 shared factors. The workers share one interpolation
@@ -683,7 +695,7 @@ function HighOrderLowRankOp(
     joint_samples     :: Int                       = 512                                     ,
     joint_roi_tol     :: Union{Nothing,T}          = nothing                                 ,
     joint_basis_report:: Union{Nothing,Ref}        = nothing                                 ,
-    normal_distribution:: Symbol                   = :single                                 ,
+    normal_distribution:: Symbol                   = :auto                                   ,
     normal_method     :: Symbol                    = :standard                               ,
     normal_coil_batch_size :: Int                  = 8                                       ,
     normal_options    :: NamedTuple                = (;)                                     ,
@@ -715,6 +727,9 @@ function HighOrderLowRankOp(
     @assert size(mask)         == (nX, nY, nZ)  "Mask must have same size as $((nX, nY, nZ)) in grid"
     @assert size(times)        == (nSam, nDyn)  "times must have size $((nSam, nDyn))"
 
+    normal_distribution, normal_options = lowrank_normal_options(
+        normal_distribution, normal_method, normal_options, gpus)
+    is_rank_batched(normal_options) && validate_rank_batch_coils(nCha)
     (; local_channels, host_master) = lowrank_storage_options(arrayType, basis_layout;
         rsvd_finalize, rsvd_backend, rsvd_distribution, normal_distribution, normal_sample_batch_size,
         normal_method, normal_coil_batch_size, normal_options, per_readout_storage,
@@ -745,13 +760,26 @@ function HighOrderLowRankOp(
     end
 
     geometry = lowrank_geometry(grid, nTerm)
-    if weighted_cur
+    input_budget = if weighted_cur
         check_weighted_cur_input_budget(T, is_gpu ? gpus : Int[], size(kspha), nCha, nVox, nCol,
             geometry.residual_term_range, concomitant, adaptive_options, joint_basis_report)
     end
-    inputs = lowrank_inputs(grid, kspha, times, k_nominal, mask, csm, fieldmap,
-        geometry.residual_term_range; recon_terms, concomitant)
-    (; kspha, csm_host, fieldmap_host, times_host, mask_idx_host, bf_err_host, kspha_err_host) = inputs
+    scheduled = normal_distribution === :rank && haskey(normal_options, :schedule)
+    fixed = get(adaptive_options, :fixed_rank, nothing)
+    pipeline_packed = weighted_cur && scheduled && get(adaptive_options, :spatial_storage, :dense) === :packed24
+    prepare_workers = pipeline_packed && !isnothing(fixed) && isnothing(get(adaptive_options, :max_memory_bytes, nothing))
+    # The four-coil workers can start planning as soon as the mask and nodes are known.
+    if prepare_workers && is_rank_batched(normal_options) && isnothing(concomitant) &&
+            csm isa Array{Complex{T},4} && fieldmap isa Array && times isa Matrix && kspha isa Array &&
+            mask isa Union{Array,BitArray} && grid.x isa Vector && grid.y isa Vector && grid.z isa Vector
+        kspha = prep_kspha(kspha, k_nominal, nTerm; recon_terms)
+        mask_idx_host = Int32.(findall(vec(mask)))
+        inputs = (; kspha, mask_idx_host, csm, grid, times, fieldmap)
+    else
+        inputs = lowrank_inputs(grid, kspha, times, k_nominal, mask, csm, fieldmap,
+            geometry.residual_term_range; recon_terms, concomitant)
+        (; kspha, csm_host, fieldmap_host, times_host, mask_idx_host, bf_err_host, kspha_err_host) = inputs
+    end
     @info "nSam=$nSam, nVox=$nVox, nDyn=$nDyn, nTerm=$nTerm, nCha=$nCha"
 
     (; effective_shared_rank_max, rsvd_chunk) = lowrank_basis_limits(T, layout, nSam, nDyn, nVox;
@@ -769,18 +797,16 @@ function HighOrderLowRankOp(
         shared_rank = L_rank
         shared_errors = T[]
     elseif use_joint_adaptive_basis
-        scheduled = normal_distribution === :rank && haskey(normal_options, :schedule)
-        fixed = get(adaptive_options, :fixed_rank, nothing)
-        pipeline_packed = weighted_cur && scheduled && get(adaptive_options, :spatial_storage, :dense) === :packed24
-        build = extra_host_bytes -> global_shared_basis(T, layout, inputs;
+        build = (prepared, extra_host_bytes) -> global_shared_basis(T, layout, prepared;
             arrayType, gpus, host_master, pipeline_packed, extra_host_bytes,
             effective_shared_rank_max, epsilon_H, rsvd_seed, rsvd_chunk, adaptive_options,
             joint_basis_report, verbose)
-        if pipeline_packed && !isnothing(fixed) && isnothing(get(adaptive_options, :max_memory_bytes, nothing))
+        if prepare_workers
             return setup_pipelined_rank_operator(build, inputs, geometry, fixed, L_rank;
-                gpus, normal_options, normal_sample_batch_size, nfft_center_correction, joint_basis_report, verbose)
+                input_budget, gpus, normal_options, normal_sample_batch_size, nfft_center_correction,
+                joint_basis_report, verbose)
         end
-        q, basis, shared_rank, shared_errors = build(0)
+        q, basis, shared_rank, shared_errors = build(inputs, 0)
     elseif use_joint_basis
         q, basis, joint_report = joint_spatial_basis(
             times_host, fieldmap_host, bf_err_host, kspha_err_host;

@@ -69,23 +69,25 @@ normal_options=(
 
 The two native kernels `rank_gather4` and `rank_output216` reuse the same
 point table. It stores two indices and 18 window values per ADC. Each worker
-also stores three words per masked voxel for fused pad/crop. The coefficient
-cache option applies only to coil batching. The rank kernels require half-support
+also stores three words per masked voxel for fused pad/crop. The single-coil
+rank kernels require half-support
 3, FFT axes from 13 to 32766, and signed 32-bit grid and point-table offsets.
 The original rank reduction combines the signal before weighting and applying
 the adjoint. Omit `normal_options` to retain standard rank execution with
 arbitrary supported sample batches.
 
-To stream coil maps in windows of up to four, add `schedule=:balanced`,
+Omit `normal_distribution=:rank` above to use the multi-GPU default,
+`normal_distribution=:auto` with `schedule=:coil_rank`. To choose a schedule
+explicitly and stream coil maps in windows of up to four, add `schedule=:balanced`,
 `:coil_rank` or `:coil_rank_compact` inside the rank `normal_options` above.
 These schedules apply time factors during interpolation, request a VkFFT
 thread target of 512 and prefetch coil maps as slots become available.
-Omit `schedule` to keep the original partition, kernels and thread target
+Set `normal_distribution=:rank` without `schedule` to keep the original partition, kernels and thread target
 of 256. See the
 [multi-GPU guide](../../docs/src/guide/multi-gpu.md#pruned-fft-on-rank-workers)
 for factor replication and pinned memory costs.
 
-Scheduled workers use two independent memory optimizations.
+These single-coil schedules use two independent memory optimizations.
 
 - If each oversampled axis has at most 1024 points, `rank_gather4_q_packed`
   and `rank_output216_q_packed` read the three interpolation origin indices
@@ -98,6 +100,18 @@ Scheduled workers use two independent memory optimizations.
   entire FFT buffer. It costs one 64-bit word per 32 source voxels plus a
   guard word. Other layouts or insufficient memory in the allocation check
   retain the full clear and indexed writes.
+
+### Four-coil rank schedule
+
+For [four-coil rank workers](../../docs/src/guide/accelerated-nufft.md#four-coil-rank-workers),
+add `schedule=:coil_rank_batched` and `coefficient_cache_bytes=1 << 30` to
+the rank example's `normal_options`. Keep `normal_method=:standard` and one
+full ADC batch. Rebuild the PTX for `native_gather_u9_4_q` and
+`native_spread_coeffs_4_q`. These kernels apply time factors while
+interpolating four coils together. The schedule requires at least two GPUs,
+two or more modes, a coil count divisible by four and half-support 3.
+Each GPU needs four FFT grids and the full scatter coefficient table.
+If the table exceeds the per-worker budget, setup reports the required bytes.
 
 ## Validation
 
@@ -113,6 +127,8 @@ weighted normals and adjoints, coil tails, multiple GPUs, cross-context close,
 and recovery from failed native setup. `test/LowRank/Execution/rank_pruned.jl`
 compares dense and Packed24 factors against the standard rank path, including
 repeated points, partial tiles, weighted RHS and cross-rank terms.
+`test/LowRank/Execution/rank_batched.jl` checks the four-coil schedule,
+weighted products, setup failures and cleanup.
 `test/LowRank/Execution/channel_pruned.jl` checks both gathers against
 full-grid products, host and device inputs, coil tails and worker cleanup.
 Run the test suite in an environment

@@ -96,7 +96,7 @@ convergence assumptions require positive definiteness on the solved space.
 
 For CUDA LowRank and resident explicit execution, place the data matrix and
 raw weight vector on `first(gpus)` using the operator's complex precision.
-With [local coil storage](/guide/multi-gpu#local-coil-storage) or an explicit
+With [local coil storage](/guide/multi-gpu#local-coil-storage) or a
 [pruned rank schedule](/guide/multi-gpu#pruned-fft-on-rank-workers), CGNR with
 `NoNormalization()` also accepts a CPU `Matrix{ComplexF32}` and raw weight
 vector. Workers form $A^H W^H W y$ with the weights bound to the normal.
@@ -109,8 +109,9 @@ CGNR starts at zero by default. For scalar L2 regularization with
 `recParams[:x0]`. The first step uses the residual
 $A^H W^H W y - (A^H W^H W A + λI)x_0$. The input image is left unchanged.
 
-Local coil storage with CPU data and explicit pruned rank schedules require
-a zero start. With an explicit schedule, CGNR can store the right-hand side and
+Local coil storage with CPU data and all pruned rank schedules require
+a zero start. This includes `:coil_rank` selected by `normal_distribution=:auto`.
+With a schedule, CGNR can store the right-hand side and
 iterates on masked voxels alone for a partial mask, a scalar zero start,
 a finite nonnegative scalar L2 weight and at most `count(mask)` iterations.
 The weighted normal and scalar L2 term preserve zero values outside the

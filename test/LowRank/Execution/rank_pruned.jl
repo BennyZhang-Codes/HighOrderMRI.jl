@@ -1,3 +1,14 @@
+struct RankPlanCloseProbe
+    devices :: Vector{Int}
+end
+
+function Base.close(plan::RankPlanCloseProbe)
+    push!(plan.devices, CUDA.deviceid(CUDA.device()))
+    length(plan.devices) == 1 && error("first plan failed to close")
+    return nothing
+end
+
+
 @testset "rank-sharded pruned CUDA execution" begin
     if test_enabled("PRUNED_NORMAL")
         gpus = test_gpus("0,1,2")
@@ -10,6 +21,21 @@
         try
             AbstractNFFTs.set_active_backend!(NonuniformFFTs.backend())
             CUDA.device!(first(gpus))
+            @testset "Cleanup visits every GPU and preserves setup errors" begin
+                visited = Int[]
+                plans = [RankPlanCloseProbe(visited) for _ in gpus]
+                @test_throws CompositeException HighOrderMRI.release_rank_plans!(plans, gpus)
+                @test visited == gpus
+                empty!(visited)
+                @test_logs (:warn, r"Failed to release unused rank plans") begin
+                    @test_throws "basis rejected" try
+                        error("basis rejected")
+                    finally
+                        HighOrderMRI.release_rank_plans!(plans, gpus; setup_failed=true)
+                    end
+                end
+                @test visited == gpus
+            end
             rng = Random.Xoshiro(4318)
             dims = (17, 16, 15)
             ns, nd, nc = 151, 3, 9
@@ -49,10 +75,13 @@
             weights = repeat(abs2.(w), nc)
             λ = 0.01f0
             @testset "$storage" for storage in (:dense, :packed24)
-                op = HighOrderLowRankOp(grid, k, times; fieldmap, mask, csm, gpus, arrayType=CuArray,
+                settings = (; fieldmap, mask, csm, gpus, arrayType=CuArray,
                     method=:direct_shared, strategy=:global, policy=:weighted_cur, epsilon_H=0.01,
                     adaptive_options=(; time_samples=48, space_samples=64, fixed_rank=6, spatial_storage=storage),
-                    normal_distribution=:rank, normal_sample_batch_size=ns*nd, normal_options=options)
+                    normal_sample_batch_size=ns*nd, normal_options=options)
+                @test_throws ArgumentError HighOrderLowRankOp(grid, k, times; settings..., normal_sample_batch_size=ns*nd-1)
+                op = HighOrderLowRankOp(grid, k, times; settings..., normal_distribution=:rank)
+                @test !haskey(op.normal_backend.options, :schedule)
                 # Reuse the same rounded factors and folded phase in the standard operator.
                 ref = HighOrderMRI.rank_shared_operator(op.q, op.basis, op.csm, op.mask_idx,
                     op.nfft_traj, dims, op.L; gpus, sample_batch_size=ns*nd)
@@ -220,6 +249,25 @@
                         @test owned.released && all(istaskdone, jobs)
                         @test isempty(pipe.buffers) && isempty(pipe.workers)
                         @test_throws ErrorException N*x
+                    end
+                    @testset "Default pruned execution" begin
+                        auto = HighOrderLowRankOp(grid, k, times; settings...)
+                        try
+                            @test auto.normal_backend.distribution === :rank
+                            @test auto.normal_backend.options.schedule === :coil_rank
+                            normal = normalOperator(auto, abs2.(w))
+                            state = auto.normal_backend.operator.state
+                            @test state.schedule == HighOrderMRI.rank_shared_schedule(6, nc, length(state.shards), :coil_rank)
+                            @test Array(auto*x) ≈ expected rtol=1e-5
+                            @test normal*x ≈ oracle rtol=1e-5
+                            HighOrderMRI.rank_shared_adjoint!(rhs, auto, data; weighted_rhs=true)
+                            @test Array(rhs) ≈ Array(ref'*CuArray(weights .* data)) rtol=1e-5
+                            pipeline = state.pipeline
+                            close(auto)
+                            @test state.released && isempty(pipeline.buffers) && isempty(pipeline.workers)
+                        finally
+                            close(auto)
+                        end
                     end
                 finally
                     close(op)

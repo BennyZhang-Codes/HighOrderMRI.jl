@@ -43,6 +43,12 @@ batched single-GPU execution initialize on the first normal request.
 Close the parent even if it was never applied. Closing a derived low-rank
 normal view alone does not stop the parent's workers.
 
+With four-coil rank scheduling, `close(op)` releases the batched FFT grids,
+interpolation tables and transfer buffers on their owning devices. Closing
+the same operator twice is safe. If setup fails, each worker releases its
+unfinished uploads. The constructor also closes any unused plans, even if
+cleanup on another device fails. It reports the original setup error.
+
 Backend release retains the parent's factor arrays. In rank mode and with local coil storage the complete
 factor masters remain in host RAM while referenced. A later use of the parent
 can recreate its backend and required streaming/regeneration queue lazily;

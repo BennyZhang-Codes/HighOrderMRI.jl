@@ -17,6 +17,35 @@ HighOrderMRI.release_rank_slots!(slots::TestRankSlots) = (slots.released = true)
     @test_throws "rank shard release failed" HighOrderMRI.release_rank_shared_worker!(shard, nothing, 1)
 end
 
+struct PinnedReleaseProbe
+    id      :: Int
+    visited :: Vector{Int}
+end
+
+function CUDA.free(buffer::PinnedReleaseProbe)
+    push!(buffer.visited, buffer.id)
+    buffer.id == 1 && error("pinned release failed")
+    return nothing
+end
+
+@testset "pinned buffer cleanup after allocation failure" begin
+    visited = Int[]
+    buffers = [PinnedReleaseProbe(i, visited) for i in 1:2]
+    @test_throws CompositeException HighOrderMRI.free_pinned_buffers!(copy(buffers))
+    @test visited == [1, 2]
+    empty!(visited)
+    @test_logs (:warn, r"Failed to release pinned host buffers") begin
+        @test_throws "pinned allocation failed" try
+            error("pinned allocation failed")
+        catch
+            HighOrderMRI.free_pinned_buffers!(buffers; setup_failed=true)
+            rethrow()
+        end
+    end
+    @test visited == [1, 2]
+    @test isempty(buffers)
+end
+
 @testset "rank-shared CPU reduction" begin
     rng = MersenneTwister(193)
     for FT in (Float32, Float64), (count, n) in ((1, 1_000_003), (2, 1), (5, 1_000_003))
@@ -34,6 +63,47 @@ end
         fill!(result, Complex{FT}(17, -3))
         HighOrderMRI.rank_shared_sum!(result, inputs, 0)
         @test all(==(Complex{FT}(17, -3)), result)
+    end
+end
+
+if CUDA.functional()
+    @testset "Temporal phase blocks and rank offsets" begin
+        rng = Xoshiro(287)
+        shape = (8, 7, 6)
+        ns, nd, nv = 17, 3, 301
+        nt = ns*nd
+        for T in (Float32, Float64)
+            kspha = randn(rng, T, 4, ns, nd)
+            nodes = randn(rng, T, 3, ns, nd)
+            q = randn(rng, Complex{T}, nt, 7)
+            basis = randn(rng, Complex{T}, nv, 7)
+            for center in (false, true)
+                phase = exp.(Complex{T}(0, T(2π)) .* CuArray(vec(kspha[1, :, :])))
+                if center
+                    shift = HighOrderMRI.lowrank_center_phase(nodes, shape)
+                    # Round the centre correction before multiplying, as in the resident operator.
+                    correction = exp.(Complex{T}(0, T(2π)) .* CuArray(shift))
+                    phase .*= correction
+                end
+                expected = Array(CuArray(q) .* (inv(sqrt(T(nv))) .* reshape(phase, :, 1)))
+                for width in (0, 3, 7)
+                    actual = copy(q)
+                    buffer_bytes = width * nt * sizeof(eltype(q))
+                    HighOrderMRI.fold_rank_shared_phases!(actual, kspha, nodes, shape, nv, center; buffer_bytes)
+                    @test actual == expected
+                end
+            end
+            for ranks in (2:5, 7:7)
+                local_q, local_basis = HighOrderMRI.rank_worker_factors((; q, basis), ranks)
+                try
+                    @test Array(local_q) == q[:, ranks]
+                    @test Array(local_basis) == basis[:, ranks]
+                finally
+                    CUDA.unsafe_free!(local_q)
+                    CUDA.unsafe_free!(local_basis)
+                end
+            end
+        end
     end
 end
 

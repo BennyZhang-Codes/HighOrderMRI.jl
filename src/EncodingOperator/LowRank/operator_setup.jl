@@ -218,11 +218,24 @@ function setup_lowrank_operator(
 end
 
 
+"""Gather coil maps as `(nVox, nCha)` in the same voxel order as the spatial basis."""
+function masked_coil_maps(csm, mask_idx)
+    coils = reshape(csm, :, size(csm, 4))
+    maps = Matrix{eltype(csm)}(undef, length(mask_idx), size(coils, 2))
+    Threads.@threads :dynamic for c in axes(coils, 2)
+        for i in eachindex(mask_idx)
+            maps[i, c] = coils[mask_idx[i], c]
+        end
+    end
+    return maps
+end
+
+
 """
     setup_pipelined_rank_operator(build, inputs, geometry, fixed, L_rank; kwargs...)
 
 Prepare the rank workers while constructing fixed-rank Packed24 factors.
-Include the resident NUFFT nodes in the builder's host memory estimate.
+Charge the NUFFT nodes and any early pinned buffers to the host budget.
 """
 function setup_pipelined_rank_operator(
     build,
@@ -230,6 +243,7 @@ function setup_pipelined_rank_operator(
     geometry,
     fixed,
     L_rank;
+    input_budget,
     gpus,
     normal_options,
     normal_sample_batch_size,
@@ -237,17 +251,39 @@ function setup_pipelined_rank_operator(
     joint_basis_report,
     verbose,
     )
-    (; kspha, mask_idx_host, csm_host) = inputs
+    (; kspha, mask_idx_host) = inputs
     (; nfft_term_range, MatrixSize, voxel_spacing) = geometry
-    nVox, nCha = size(csm_host)
+    nVox = length(mask_idx_host)
+    nCha = haskey(inputs, :csm) ? size(inputs.csm, 4) : size(inputs.csm_host, 2)
     nodes = lowrank_nodes(kspha, nfft_term_range, voxel_spacing)
-    nworker = min(length(gpus), fixed, nCha)
+    nworker = rank_worker_count(fixed, nCha, length(gpus), normal_options)
+    host_slack = input_budget.host_budget - input_budget.preparation_bytes - sizeof(nodes)
     try
-        return with_rank_plans(nodes, mask_idx_host, MatrixSize, gpus, nworker, normal_options) do preparation
-            q, basis, _, _ = build(sizeof(nodes))
+        return with_rank_plans(nodes, mask_idx_host, MatrixSize, gpus, nworker, normal_options; host_slack) do preparation
+            prepared = if haskey(inputs, :csm)
+                csm_host = masked_coil_maps(inputs.csm, mask_idx_host)
+                (; csm_host, mask_idx_host, times_host=inputs.times, kspha, grid=inputs.grid,
+                    fieldmap=inputs.fieldmap, terms=geometry.residual_term_range)
+            else
+                inputs
+            end
+            extra = sizeof(nodes)
+            batched = !isnothing(preparation) && is_rank_batched(normal_options)
+            if batched
+                extra += rank_batch_host_bytes(nworker, nVox, size(nodes, 2)*size(nodes, 3))
+                prepared = merge(prepared, (; host_budget_snapshot=input_budget, resident_shards=true))
+            end
+            q, basis, _, _ = build(prepared, extra)
             CUDA.device!(first(gpus)) do
-                fold_rank_shared_phases!(q, kspha, nodes, MatrixSize, nVox, nfft_center_correction)
-                rank_shared_operator(q, basis, csm_host, mask_idx_host, nodes, MatrixSize, L_rank;
+                # Leave room for the FFT plan being prepared on the primary GPU.
+                buffer_bytes = if batched
+                    reserve = rank_plan_bytes(MatrixSize, size(q, 1), nVox, normal_options)
+                    Int(clamp(CUDA.free_memory() - reserve, 0, 256 << 20))
+                else
+                    0
+                end
+                fold_rank_shared_phases!(q, kspha, nodes, MatrixSize, nVox, nfft_center_correction; buffer_bytes)
+                rank_shared_operator(q, basis, prepared.csm_host, mask_idx_host, nodes, MatrixSize, L_rank;
                     gpus, sample_batch_size=normal_sample_batch_size, options=normal_options, verbose, preparation)
             end
         end

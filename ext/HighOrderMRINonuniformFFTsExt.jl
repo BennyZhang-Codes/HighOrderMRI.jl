@@ -22,6 +22,8 @@ function NonuniformFFTs._type2_fft!(data::BatchedFFTData)
     return data.us
 end
 
+const BatchedResource = Union{CuArray,NonuniformFFTs.AbstractFFTs.Plan}
+
 struct BatchedHighOrderNormalWorkspace{B,M,P,E,S}
     plan::P
     q::CuMatrix{ComplexF32}
@@ -39,15 +41,17 @@ struct BatchedHighOrderNormalWorkspace{B,M,P,E,S}
     point_ids::CuVector{Int32}
     chunks::CuMatrix{Int32}
     execution::E
+    buffers::Vector{BatchedResource}
 end
 
-function batched_fft_plan(p, ::Val{B}; plan_transforms=true) where {B}
+function batched_fft_plan(p, ::Val{B}, own; plan_transforms=true) where {B}
     dims = size(first(p.data.us))
-    buffer = CUDA.zeros(ComplexF32, dims..., B)
-    us = ntuple(c -> view(buffer, :, :, :, c), Val(B))
+    buffer = own(CUDA.zeros(ComplexF32, dims..., B))
+    # Each contiguous view holds its own reference to the FFT allocation.
+    us = ntuple(c -> own(view(buffer, :, :, :, c)), Val(B))
     axes = (1, 2, 3)
-    forward = plan_transforms ? NonuniformFFTs.AbstractFFTs.plan_fft!(buffer, axes) : nothing
-    backward = plan_transforms ? NonuniformFFTs.AbstractFFTs.plan_bfft!(buffer, axes) : nothing
+    forward = plan_transforms ? own(NonuniformFFTs.AbstractFFTs.plan_fft!(buffer, axes)) : nothing
+    backward = plan_transforms ? own(NonuniformFFTs.AbstractFFTs.plan_bfft!(buffer, axes)) : nothing
     data = BatchedFFTData{3,B,typeof(p.data.ks),typeof(us),typeof(buffer),typeof(forward),typeof(backward)}(
         p.data.ks, us, buffer, forward, backward)
     return NonuniformFFTs.PlanNUFFT(p.kernels, p.backend, p.kernel_evalmode, p.σ,
@@ -148,6 +152,19 @@ end
 @inline periodic_window_index(value,size) =
     ifelse(value<1,value+size,ifelse(value>size,value-size,value))
 
+# Only rank workers pass a private, single-transform plan here. In 0.9.6,
+# set_points! copies the three rows of a coordinate matrix into separate
+# vectors. The batched plan keeps its own grid and CPU wave numbers.
+function H.release_rank_batch_plan!(plan::NonuniformFFTs.NFFTPlan{Float32,3})
+    p = plan.p
+    blocks = p.blocks
+    phi = map(NonuniformFFTs.fourier_coefficients, p.kernels)
+    release_pruned_resources!(p.data.plan_fw, p.data.plan_bw, p.data.us...,
+        p.points..., p.index_map..., phi..., blocks.cumulative_npoints_per_block,
+        blocks.blockidx, blocks.pointperm; setup_failed=true)
+    return nothing
+end
+
 # Local-channel workers can finish planning and retire scratch storage before
 # allocating their complete factor copies. The bound workspace owns the cache.
 function H.prepare_highorder_batched_workspace(plan::NonuniformFFTs.NFFTPlan{Float32,3},
@@ -164,42 +181,61 @@ function H.prepare_highorder_batched_workspace(plan::NonuniformFFTs.NFFTPlan{Flo
     maximum(dims) <= 2^24 || throw(ArgumentError("batched point offsets exceed exact Float32 integer range"))
     nv = length(mask_idx)
     nt < typemax(Int32) || throw(ArgumentError("batched sample indices exceed Int32"))
-    starts = CUDA.zeros(Int32,nt,3)
-    windows = CUDA.zeros(Float32,nt,2M,3)
-    permutation = CuArray(Int32.(Array(p.blocks.pointperm)))
-    @cuda threads=256 blocks=cld(nt,256) kernel_cache_windows!(starts,windows,permutation,
-        p.points,p.kernels,p.kernel_evalmode,p.point_transform_fold,nt,Val(M))
-    ids,chunks = output_point_lists(Array(starts),dims,M)
-    mask_to_fft = CUDA.zeros(Int32,nv)
-    experimental = get(options, :fft, :cufft) === :vkfft_pruned
-    fft_to_mask = CUDA.zeros(Int32,experimental ? 0 : prod(dims))
-    deconvolution = CUDA.zeros(Float32,nv)
-    phi = map(NonuniformFFTs.fourier_coefficients,p.kernels)
-    @cuda threads=256 blocks=cld(nv,256) kernel_spatial_maps!(mask_to_fft,fft_to_mask,
-        deconvolution,mask_idx,p.index_map,phi,grid_size,dims,nv)
-    point_ids = CuArray(ids)
-    batched = batched_fft_plan(p,Val(batch); plan_transforms=!experimental)
+    buffers = BatchedResource[]
+    own(a) = (push!(buffers, a); a)
     execution = nothing
     try
+        starts = own(CUDA.zeros(Int32,nt,3))
+        windows = own(CUDA.zeros(Float32,nt,2M,3))
+        permutation = own(CuArray(Int32.(Array(p.blocks.pointperm))))
+        @cuda threads=256 blocks=cld(nt,256) kernel_cache_windows!(starts,windows,permutation,
+            p.points,p.kernels,p.kernel_evalmode,p.point_transform_fold,nt,Val(M))
+        experimental = get(options, :fft, :cufft) === :vkfft_pruned
+        cpu_starts = Array(starts)
+        ids,chunks,origins = if experimental && M == 3 && batch == 4 &&
+                get(options, :schedule, nothing) === :coil_rank_batched
+            pruned_output_point_lists(cpu_starts, dims)
+        else
+            (output_point_lists(cpu_starts,dims,M)..., nothing)
+        end
+        mask_to_fft = own(CUDA.zeros(Int32,nv))
+        fft_to_mask = own(CUDA.zeros(Int32,experimental ? 0 : prod(dims)))
+        deconvolution = own(CUDA.zeros(Float32,nv))
+        phi = map(NonuniformFFTs.fourier_coefficients,p.kernels)
+        @cuda threads=256 blocks=cld(nv,256) kernel_spatial_maps!(mask_to_fft,fft_to_mask,
+            deconvolution,mask_idx,p.index_map,phi,grid_size,dims,nv)
+        point_ids = own(CuArray(ids))
+        batched = batched_fft_plan(p,Val(batch),own; plan_transforms=!experimental)
         if experimental
             M == 3 || throw(ArgumentError("experimental pruned execution requires NUFFT half-support 3"))
-            batched, execution = pruned_batched_plan(batched, starts, windows, ids, chunks, mask_idx, grid_size, options, Val(batch); point_ids)
+            batched, execution = pruned_batched_plan(batched, cpu_starts, windows, ids, chunks,
+                mask_idx, grid_size, options, Val(batch); point_ids, origins)
         end
-        return (; batched, execution, batch, M, mask_to_fft, fft_to_mask, deconvolution,
-            starts, windows, permutation, point_ids, chunks=CuArray(chunks))
+        # The point lists and window tables replace the original plan's points
+        # and blocks. Keep only the FFT data and the original gather scale.
+        prefactor = prod(map(NonuniformFFTs.Kernels.gridstep, p.kernels))
+        # The cuFFT scatter writes real components through a second grid handle.
+        components = experimental ? nothing : own(reinterpret(Float32,batched.data.buffer))
+        return (; batched=(; batched.data, prefactor, components), execution, batch, M, mask_to_fft, fft_to_mask,
+            deconvolution, starts, windows, permutation, point_ids, chunks=own(CuArray(chunks)), buffers)
     catch
-        execution === nothing || close(execution)
+        H.release_highorder_batched_cache!((; execution, buffers); setup_failed=true)
         rethrow()
     end
 end
 
 function H.bind_highorder_batched_workspace(cache,q,basis,csm,weights2)
     (; batched, execution, batch, M, mask_to_fft, fft_to_mask, deconvolution,
-        starts, windows, permutation, point_ids, chunks) = cache
+        starts, windows, permutation, point_ids, chunks, buffers) = cache
     nt = size(q,1)
+    # Fused kernels read and write channel directly, without a per-mode ADC buffer.
+    samples = CUDA.zeros(ComplexF32, fuses_temporal(execution) ? 0 : nt, batch)
+    push!(buffers, samples)
+    channel = CUDA.zeros(ComplexF32, nt, batch)
+    push!(buffers, channel)
     return BatchedHighOrderNormalWorkspace{batch,M,typeof(batched),typeof(execution),typeof(basis)}(
-        batched,q,basis,csm,weights2,CUDA.zeros(ComplexF32,nt,batch),CUDA.zeros(ComplexF32,nt,batch),
-        mask_to_fft,fft_to_mask,deconvolution,starts,windows,permutation,point_ids,chunks,execution)
+        batched,q,basis,csm,weights2,samples,channel,
+        mask_to_fft,fft_to_mask,deconvolution,starts,windows,permutation,point_ids,chunks,execution,buffers)
 end
 
 function kernel_batched_pad!(buffer,x,basis,r,csm,c0,fft_to_mask,beta,nf,C,::Val{B}) where {B}
@@ -349,13 +385,10 @@ function kernel_batched_reduce!(out,buffer,basis,r,csm,c0,mask_to_fft,beta,nf,nv
     return nothing
 end
 
-function forward_batch!(workspace::BatchedHighOrderNormalWorkspace{B,M},x,c0) where {B,M}
+function forward_batch!(workspace::BatchedHighOrderNormalWorkspace, x, c0, modes=axes(workspace.q,2))
     p = workspace.plan
-    dims = size(first(p.data.us))
-    nf,nt,C = prod(dims),size(workspace.q,1),size(workspace.csm,2)
-    prefactor = prod(map(NonuniformFFTs.Kernels.gridstep,p.kernels))
     fill!(workspace.channel,0)
-    for r in axes(workspace.q,2)
+    for r in modes
         pad_batch!(workspace,x,r,c0,workspace.execution)
         NonuniformFFTs._type2_fft!(p.data)
         gather_batch!(workspace,r,workspace.execution)
@@ -363,15 +396,19 @@ function forward_batch!(workspace::BatchedHighOrderNormalWorkspace{B,M},x,c0) wh
     return nothing
 end
 
-function adjoint_batch!(out,workspace::BatchedHighOrderNormalWorkspace{B,M},c0,weighted) where {B,M}
+function adjoint_batch!(out, workspace::BatchedHighOrderNormalWorkspace{B}, c0, weighted,
+    modes=axes(workspace.q,2),
+) where {B}
     p = workspace.plan
     dims = size(first(p.data.us))
     nf,nt,nv,C = prod(dims),size(workspace.q,1),length(out),size(workspace.csm,2)
     scale = Float32(prod(n -> 2π/n,dims))
-    for r in axes(workspace.q,2)
-        @cuda threads=256 blocks=cld(nt*B,256) kernel_weighted_samples!(workspace.samples,
-            workspace.channel,workspace.q,workspace.weights2,r,nt,weighted)
-        spread_batch!(workspace,workspace.execution)
+    for r in modes
+        if !fuses_temporal(workspace.execution)
+            @cuda threads=256 blocks=cld(nt*B,256) kernel_weighted_samples!(workspace.samples,
+                workspace.channel,workspace.q,workspace.weights2,r,nt,weighted)
+        end
+        spread_batch!(workspace,workspace.execution,r,weighted)
         NonuniformFFTs._type1_fft!(p.data)
         @cuda threads=256 blocks=cld(nv,256) kernel_batched_reduce!(out,p.data.buffer,
             workspace.basis,r,workspace.csm,c0,workspace.mask_to_fft,workspace.deconvolution,nf,nv,C,scale,Val(B))
@@ -422,26 +459,40 @@ function gather_batch!(workspace::BatchedHighOrderNormalWorkspace{B,M},r,::Nothi
     p = workspace.plan
     dims = size(first(p.data.us))
     nf, nt = prod(dims), size(workspace.q,1)
-    prefactor = prod(map(NonuniformFFTs.Kernels.gridstep,p.kernels))
+    prefactor = p.prefactor
     @cuda threads=128 blocks=cld(nt*8,128) kernel_batched_gather!(workspace.channel,p.data.buffer,
         workspace.starts,workspace.windows,workspace.permutation,dims,nt,nf,prefactor,workspace.q,r,Val(M),Val(B))
     return nothing
 end
 
-function spread_batch!(workspace::BatchedHighOrderNormalWorkspace{B,M},::Nothing) where {B,M}
+fuses_temporal(::Nothing) = false
+
+function spread_batch!(workspace::BatchedHighOrderNormalWorkspace{B,M},::Nothing,r,weighted) where {B,M}
     p = workspace.plan
     dims, nt = size(first(p.data.us)), size(workspace.q,1)
     fill!(p.data.buffer,0)
     shared_bytes = (4cld(3+6M,4)+2B)*32*sizeof(Float32)
     @cuda threads=64 blocks=size(workspace.chunks,1) shmem=shared_bytes kernel_batched_spread!(
-        reinterpret(Float32,p.data.buffer),workspace.samples,workspace.starts,workspace.windows,
+        p.components,workspace.samples,workspace.starts,workspace.windows,
         workspace.permutation,workspace.point_ids,workspace.chunks,dims,nt,prod(dims),Val(M),Val(B))
     return nothing
 end
 
-function H.release_highorder_batched_workspace!(workspace::BatchedHighOrderNormalWorkspace)
-    workspace.execution === nothing || close(workspace.execution)
+Base.close(w::BatchedHighOrderNormalWorkspace) = H.release_highorder_batched_workspace!(w)
+
+# The cache transfers its buffers to the bound workspace. Q, S, coil maps
+# and weights belong to the caller. Destroy the FFT plan before its grid.
+function H.release_highorder_batched_cache!(cache; setup_failed=false)
+    try
+        release_pruned_resources!(Iterators.reverse(cache.buffers)...; cache.execution, setup_failed)
+    finally
+        empty!(cache.buffers)
+    end
     return nothing
+end
+
+function H.release_highorder_batched_workspace!(workspace::BatchedHighOrderNormalWorkspace)
+    return H.release_highorder_batched_cache!(workspace)
 end
 
 include("NonuniformFFTs/experimental_pruned.jl")

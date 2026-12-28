@@ -204,8 +204,9 @@ Device IDs in `gpus` start at zero and refer to the GPUs visible to Julia.
 For example, `gpus=[0,1]` selects the first two. `rsvd_distribution` controls
 local randomized SVD during basis construction. `normal_distribution`
 controls how the solver distributes work across coils, readouts or shared
-modes. The default is `:single`. See the [multi-GPU guide](/guide/multi-gpu)
-for supported combinations and a two-GPU example.
+modes. The default, `:auto`, uses one device unless you select the
+[multi-GPU pruned FFT path](/guide/multi-gpu#pruned-fft-on-rank-workers)
+with `normal_method=:standard`.
 
 For multi-GPU execution, start Julia with multiple threads.
 

@@ -39,6 +39,22 @@ function lowrank_layout(
         weighted_cur, region_weighted, rank_cap)
 end
 
+"""
+    lowrank_normal_options(distribution, method, options, gpus)
+
+Resolve the distribution before deciding where the master factors live.
+An explicit `:rank` without a schedule keeps the original rank partition.
+The rank backend checks the layout, ADC batch and native resources.
+"""
+function lowrank_normal_options(distribution, method, options, gpus)
+    distribution === :auto || return distribution, options
+    if length(gpus) > 1 && method === :standard && get(options, :fft, nothing) === :vkfft_pruned
+        haskey(options, :schedule) || (options = (; options..., schedule=:coil_rank))
+        return :rank, options
+    end
+    return :single, options
+end
+
 """Check backend options and determine which factors must remain on the host."""
 function lowrank_storage_options(
     arrayType,
@@ -59,7 +75,7 @@ function lowrank_storage_options(
     rsvd_finalize in (:svd, :gram) || throw(ArgumentError("rsvd_finalize must be :svd or :gram, " * "got $rsvd_finalize"))
     rsvd_backend in (:auto, :chunked, :kernel) || throw(ArgumentError("Unsupported rsvd_backend=$rsvd_backend"))
     rsvd_distribution in (:auto, :single, :voxel) || throw(ArgumentError("Unsupported rsvd_distribution=$rsvd_distribution; " * "expected :auto, :single, or :voxel"))
-    normal_distribution in (:single, :channel, :readout, :rank) || throw(ArgumentError("Unsupported normal_distribution=$normal_distribution; expected :single, :channel, :readout, or :rank"))
+    normal_distribution in (:single, :channel, :readout, :rank) || throw(ArgumentError("Unsupported normal_distribution=$normal_distribution; expected :auto, :single, :channel, :readout, or :rank"))
     normal_sample_batch_size > 0 || throw(ArgumentError("normal_sample_batch_size must be positive"))
     normal_method in (:standard, :batched) || throw(ArgumentError("normal_method must be :standard or :batched"))
     normal_coil_batch_size > 0 || throw(ArgumentError("normal_coil_batch_size must be positive"))

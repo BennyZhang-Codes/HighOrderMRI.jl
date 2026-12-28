@@ -21,8 +21,13 @@ end
 function prepare_channel_cache(op, nodes, batch, options)
     plan = plan_nfft(CuArray, nodes, op.grid_size; m=3, σ=1.25, gpu_method=:global_memory)
     mask_idx = CuArray(op.mask_idx)
-    cache = prepare_highorder_batched_workspace(plan, size(op.q, 1), mask_idx, op.grid_size, batch; options)
-    return (; cache, mask_idx)
+    try
+        cache = prepare_highorder_batched_workspace(plan, size(op.q, 1), mask_idx, op.grid_size, batch; options)
+        return (; cache, mask_idx)
+    catch
+        CUDA.unsafe_free!(mask_idx)
+        rethrow()
+    end
 end
 
 
@@ -37,18 +42,20 @@ function deploy_channel_shard(op, gpu, channels, weights2, prepared)
     required <= CUDA.free_memory() + reusable ||
         throw(ArgumentError("insufficient memory for channel factors and workspace on GPU $gpu"))
 
-    q = CuArray(op.q)
-    basis = op.basis isa PackedSpatialBasis ? _packed_spatial_to_backend(op.basis, CuArray) : CuArray(op.basis)
-    csm = CuArray(@view op.csm[:, channels])
-    weights = CuArray(weights2)
-    batched = bind_highorder_batched_workspace(cache, q, basis, csm, weights)
-    workspace = MultiGPUHighOrderNormalWorkspace{Float32}(
-        (CuVector{ComplexF32}(undef, 0) for _ in 1:5)...,
-        CuVector{ComplexF32}(undef, v), CuVector{ComplexF32}(undef, v))
-    P = AbstractNFFTPlan{Float32}
-    return MultiGPUHighOrderNormalShard{Float32,P,typeof(batched),typeof(basis)}(
-        gpu, channels, 1:op.nDyn, q, basis, csm, weights, mask_idx, nothing, P[],
-        nothing, :shared, op.nSam, op.grid_size, workspace, batched, false)
+    return with_worker_buffers() do own
+        q = own(CuArray(op.q))
+        basis = own(op.basis isa PackedSpatialBasis ? _packed_spatial_to_backend(op.basis, CuArray) : CuArray(op.basis))
+        csm = own(CuArray(@view op.csm[:, channels]))
+        weights = own(CuArray(weights2))
+        batched = bind_highorder_batched_workspace(cache, q, basis, csm, weights)
+        workspace = MultiGPUHighOrderNormalWorkspace{Float32}(
+            (own(CuVector{ComplexF32}(undef, 0)) for _ in 1:5)...,
+            own(CuVector{ComplexF32}(undef, v)), own(CuVector{ComplexF32}(undef, v)))
+        P = AbstractNFFTPlan{Float32}
+        MultiGPUHighOrderNormalShard{Float32,P,typeof(batched),typeof(basis)}(
+            gpu, channels, 1:op.nDyn, q, basis, csm, weights, mask_idx, nothing, P[],
+            nothing, :shared, op.nSam, op.grid_size, workspace, batched, false)
+    end
 end
 
 

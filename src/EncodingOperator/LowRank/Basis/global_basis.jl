@@ -30,7 +30,7 @@ function check_weighted_cur_input_budget(
         end
         error("Weighted CUR basis construction failed: memory_budget")
     end
-    return nothing
+    return (; memory.host_available, memory.host_budget, preparation_bytes)
 end
 
 """
@@ -58,15 +58,32 @@ function global_shared_basis(
     verbose,
     ) where T
     (; weighted_cur, dual_region, region_weighted, rank_cap) = layout
-    (; times_host, fieldmap_host, bf_err_host, kspha_err_host) = inputs
+    times_host = inputs.times_host
+    direct = haskey(inputs, :grid)
+    if !direct
+        (; fieldmap_host, bf_err_host, kspha_err_host) = inputs
+    end
     if weighted_cur
-        host_bytes = sizeof(inputs.csm_host) + sizeof(inputs.mask_idx_host) + inputs.basis_bytes +
-            sizeof(times_host) + sizeof(fieldmap_host) + sizeof(bf_err_host) + sizeof(kspha_err_host) +
-            extra_host_bytes
-        result = joint_weighted_cur_spatial_basis(times_host, fieldmap_host, bf_err_host, kspha_err_host;
-            epsilon_H, arrayType, gpus, host_master, pipeline_packed,
+        host_bytes = sizeof(inputs.csm_host) + sizeof(inputs.mask_idx_host) + sizeof(times_host) + extra_host_bytes
+        if direct
+            host_bytes += sizeof(inputs.kspha)
+        else
+            host_bytes += inputs.basis_bytes + sizeof(fieldmap_host) + sizeof(bf_err_host) + sizeof(kspha_err_host)
+        end
+        options = (; epsilon_H, arrayType, gpus, host_master, pipeline_packed,
+            host_budget_snapshot=get(inputs, :host_budget_snapshot, nothing),
+            resident_shards=get(inputs, :resident_shards, false),
             rank_max=rank_cap, seed=rsvd_seed, chunk_size=rsvd_chunk, resident_host_bytes=host_bytes,
             adaptive_options...)
+        result = if direct
+            (; grid, kspha, fieldmap, mask_idx_host, terms) = inputs
+            input_bytes = big(sizeof(T))*(length(times_host)+length(mask_idx_host))*(length(terms)+1)
+            _weighted_cur_from_features(times_host, input_bytes; options...) do
+                weighted_cur_phase_matrices(grid, kspha, times_host, fieldmap, mask_idx_host, terms)
+            end
+        else
+            joint_weighted_cur_spatial_basis(times_host, fieldmap_host, bf_err_host, kspha_err_host; options...)
+        end
     elseif dual_region
         allowed = (:max_extra_tiers, :max_seconds, :memory_fraction, :max_memory_bytes, :spatial_storage)
         all(k -> k in allowed, keys(adaptive_options)) ||

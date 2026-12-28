@@ -58,6 +58,20 @@ function test_packed_spatial_storage(array_type)
         @test host_copy[3, 1] == 2im
         @test_throws BoundsError host_copy[34, 1]
 
+        # Nonzero mode offset and a partial final group of 32 voxels.
+        source = f._packed_spatial_pack(reshape(ComplexF32.(1:260), 65, 4))
+        bytes = reshape(source.payload, 6*65, 4)
+        for modes in (2:4, Colon(), 1:0, [4, 1, 4])
+            shard = f._packed_spatial_rank_copy(source, modes, array_type)
+            try
+                @test Array(shard.payload) == vec(bytes[:, modes])
+                @test Array(shard.scales) == source.scales[:, modes]
+            finally
+                f._packed_spatial_release!(shard)
+            end
+        end
+        @test_throws BoundsError f._packed_spatial_rank_copy(source, 2:5, array_type)
+
         tiled = f._packed_spatial_allocate(Float32, 33, 2, array_type)
         try
             source = array_type(fixture.x)

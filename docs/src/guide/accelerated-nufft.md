@@ -41,7 +41,7 @@ window determines the actual support.
 | Standard shared operator | `normal_method=:standard`, no native options | Active NFFT backend |
 | Batch coils on one GPU or within a coil group | `:batched`, `:single` or `:channel` | cuFFT and Julia CUDA kernels |
 | Native coil batches | `:batched` with `fft=:vkfft_pruned` in `normal_options` | Pruned VkFFT and native kernels |
-| Native rank workers | `:standard`, `normal_distribution=:rank`, full ADC batch and `fft=:vkfft_pruned` | Pruned VkFFT, cooperative gather and output-driven scatter |
+| Native rank workers | `:standard`, `normal_distribution=:auto` or `:rank`, full ADC batch and `fft=:vkfft_pruned` | Pruned VkFFT with single-coil or [four-coil interpolation](#four-coil-rank-workers) |
 
 The last three paths require 3D Float32 CUDA shared factors and the
 NonuniformFFTs 0.9.6 extension. Load it in the active Julia environment
@@ -121,7 +121,7 @@ reuse the worker's FFT grid, fuse the masked image operations with padding and
 cropping, and share one interpolation table between both directions. Build the
 [native resources](/reference/highorderlowrankop#experimental-pruned-fft-combination)
 and select the backend after loading HighOrderMRI. For an existing Weighted CUR
-problem with `kspha` of size `(nTerm, nSam, nDyn)`, two visible GPUs and a
+problem with `kspha` of size `(nTerm, nSam, nDyn)`, three visible GPUs and a
 complex image `x` on GPU 0, use the following settings.
 
 ```julia
@@ -130,12 +130,10 @@ AbstractNFFTs.set_active_backend!(NonuniformFFTs.backend())
 
 resources = ENV["HIGHORDERMRI_RESOURCES"]
 op = HighOrderLowRankOp(grid, kspha, times; fieldmap, csm, mask,
-    arrayType=CuArray, gpus=[0, 1], method=:direct_shared, strategy=:global,
+    arrayType=CuArray, gpus=[0, 1, 2], method=:direct_shared, strategy=:global,
     policy=:weighted_cur, epsilon_H=0.01, adaptive_options=(; spatial_storage=:packed24),
-    normal_distribution=:rank, normal_method=:standard,
     normal_sample_batch_size=size(kspha, 2)*size(kspha, 3),
     normal_options=(fft=:vkfft_pruned,
-        # schedule=:coil_rank,
         native_ptx=joinpath(resources, "highorder_native.ptx"),
         vkfft_library=joinpath(resources, "libhighorder_vkfft.so")))
 signal = try
@@ -145,19 +143,57 @@ finally
 end
 ```
 
-The interpolation table depends on the order of the acquired samples and
-the FFT grid. Changing the trajectory between batches would invalidate it.
-For smaller batches, omit
-`normal_options`. Each worker needs about 80 bytes per ADC and 12 bytes per
-masked voxel for the tables, plus tile indices, temporary storage, the
-NUFFT plan and the usual rank buffers. Check each device separately.
+Here `normal_distribution=:auto` and `normal_method=:standard` select
+`schedule=:coil_rank`. With at least three coils and three modes, GPU 0
+processes the first block of modes for every coil. GPUs 1 and 2 alternate
+coils for the remaining modes.
+Specify `normal_distribution=:rank` without a schedule for the original partition.
 
-Use a half-support of 3 and oversampled axes of length 13–32766.
+The interpolation table depends on the sample order and FFT grid.
+For smaller ADC batches, set `normal_distribution=:rank` and omit
+`normal_options`. Each single-coil pruned worker needs about 80 bytes per
+ADC and 12 bytes per masked voxel for the tables, plus tile indices,
+temporary storage, the NUFFT plan and the usual rank buffers.
+Check each device separately.
+
+For single-coil interpolation, use a half-support of 3 and oversampled axes of length 13–32766.
 Both the total oversampled grid size and `20 * nSam * nDyn` must be
 strictly below `typemax(Int32)`. The optional
 [coil and rank schedules](/guide/multi-gpu#pruned-fft-on-rank-workers)
 partition the work differently. With only two workers they can reduce to
-an ordinary split. Omit the coil-batch cache keyword in rank mode.
+an ordinary split. Omit the coil-batch cache keyword for these schedules.
+
+### Four-coil rank workers
+
+To process four coils in each FFT batch, replace `normal_options` in the
+rank example above with the following tuple. Keep `normal_method=:standard`
+and one batch of all ADC samples. Rebuild the PTX for the fused kernels.
+
+```julia
+normal_options = (fft=:vkfft_pruned, schedule=:coil_rank_batched,
+    native_ptx=joinpath(resources, "highorder_native.ptx"),
+    vkfft_library=joinpath(resources, "libhighorder_vkfft.so"),
+    coefficient_cache_bytes=1 << 30)
+```
+
+This [schedule](/guide/multi-gpu#pruned-fft-on-rank-workers) requires at least
+two GPUs, at least two modes, a coil count divisible by four and half-support 3.
+The batch size is fixed at four regardless of `normal_coil_batch_size`.
+The four oversampled grids together must contain fewer than `typemax(Int32)`
+complex values per GPU. Both `18 * nSam * nDyn` and `12 * P` must fit in
+`Int32`, where `P` counts ADC–tile pairs. The cache budget above allows up
+to 1 GiB per GPU. Setup fails if the full scatter coefficient table exceeds
+the budget. See the
+[memory estimates](/guide/performance#shared-factor-storage).
+
+For fixed-rank W-CUR with Packed24 storage, the four-coil schedule can
+prepare FFT grids and pinned transfer buffers while the CPU gathers coil
+maps and builds the phase features. With dense host arrays and no separate
+concomitant terms, all coils use the same mask indices. The first columns
+of the temporal and spatial feature matrices pair sample time with static
+off-resonance. The remaining columns pair the residual field coefficients
+with their spherical harmonics. The general input path also handles
+concomitant fields.
 
 ## Check the change
 

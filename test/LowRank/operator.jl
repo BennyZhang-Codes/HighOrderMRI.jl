@@ -26,6 +26,7 @@
         rsvd_finalize=:gram,
     )
 
+    @test op.normal_backend.distribution === :single
     nVox = sum(mask)
     nPoint = nSam * nDyn
     for invalid in (NaN, Inf, -Inf, 2.0 * floatmax(T))

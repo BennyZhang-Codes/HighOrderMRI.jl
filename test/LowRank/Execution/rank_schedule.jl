@@ -2,6 +2,22 @@
     plan = HighOrderMRI.rank_shared_schedule
     schedules = (:balanced, :coil_rank, :coil_rank_compact)
 
+    @testset "Automatic distribution" begin
+        resolve = HighOrderMRI.lowrank_normal_options
+        native = (; fft=:vkfft_pruned)
+        gpus = [0, 1, 2]
+        @test resolve(:auto, :standard, (;), gpus) == (:single, (;))
+        @test resolve(:auto, :batched, native, gpus) == (:single, native)
+        @test resolve(:auto, :standard, native, [0]) == (:single, native)
+        @test resolve(:auto, :standard, native, gpus) == (:rank, (; native..., schedule=:coil_rank))
+        for schedule in schedules
+            options = (; native..., schedule)
+            @test resolve(:auto, :standard, options, gpus) == (:rank, options)
+        end
+        @test resolve(:rank, :standard, native, gpus) == (:rank, native)
+        @test resolve(:channel, :batched, native, gpus) == (:channel, native)
+    end
+
     @testset "MID76 worker layouts" begin
         b = plan(31, 32, 5, :balanced)
         @test b.ranks == [1:6, 7:13, 14:19, 20:25, 26:31]

@@ -112,7 +112,14 @@
                         @test norm(Array(actual)[indices]-dense_normal)/norm(dense_normal) < 4e-3
                         @test_throws ArgumentError normalOperator(op, CuArray(D .+ 0.1f0))
                         shards = copy(backend.state.shards)
+                        plans = [s.batched_workspace.plan for s in shards]
                         close(op)
+                        for plan in plans
+                            @test_throws ArgumentError pointer(plan.components)
+                            @test_throws ArgumentError pointer(plan.data.buffer)
+                            @test iszero(plan.data.forward.handle)
+                            @test iszero(plan.data.backward.handle)
+                        end
                         @test backend.state.released
                         @test !isempty(shards) &&
                               all(s -> s.released && isnothing(s.batched_workspace), shards)

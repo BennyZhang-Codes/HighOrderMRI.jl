@@ -70,6 +70,7 @@ function _weighted_cur_full_q(
     memory_budget_bytes :: Int  = typemax(Int),
     memory_fraction     :: Real = 0.7,
     device_memory_bytes         = nothing,
+    resident_shards     :: Bool = false,
     check_budget                = nothing,
     )
     size(A, 2) == size(Pj, 2) && size(Pj, 1) == size(L, 1) ||
@@ -86,7 +87,7 @@ function _weighted_cur_full_q(
     result = project_factors(A, negative_dictionary, L;
         gpus, storage=:dense, assembly=:host, chunk_size, memory_fraction,
         memory_budget_bytes=memory_budget_bytes-Int(dictionary_bytes), device_memory_bytes,
-        check_budget, reuse_dense_workspace=true)
+        check_budget, reuse_dense_workspace=true, resident_shards)
     diagnostics = merge(result.diagnostics, (;
         host_peak_estimate=result.diagnostics.host_peak_estimate+Int(dictionary_bytes),
         dictionary_bytes=Int(dictionary_bytes), phase_entries=BigInt(size(A, 1))*size(Pj, 1)))
@@ -158,7 +159,7 @@ function _weighted_cur_build(A::Matrix{Float32}, P::Matrix{Float32}, roi, offset
     max_seconds::Real=1800.0, retain_indices::Bool=false, seed::Int=1234,
     chunk_size::Int=4096, gpus::Vector{Int}=Int[], host_master::Bool=false,
     samples=nothing, panels=nothing, resident_host_bytes::Integer=0,
-    memory=nothing, pipeline_packed::Bool=false,
+    memory=nothing, pipeline_packed::Bool=false, resident_shards::Bool=false,
     started=time_ns(), stages=Dict{Symbol,Float64}(),
 )
     _weighted_cur_validate(epsilon_H, rank_max, fixed_rank, spatial_storage, memory_fraction,
@@ -265,7 +266,7 @@ function _weighted_cur_build(A::Matrix{Float32}, P::Matrix{Float32}, roi, offset
         q_projected = measure(:temporal_projection) do
             _weighted_cur_full_q(A, Pj, chosen_map; gpus, chunk_size,
                 memory_budget_bytes=memory.host_budget-Int(geometry_bytes),
-                memory_fraction, device_memory_bytes=max_memory_bytes, check_budget)
+                memory_fraction, device_memory_bytes=max_memory_bytes, check_budget, resident_shards)
         end
         q = q_projected.q
         co = measure(:rounded_calibration) do
@@ -285,7 +286,7 @@ function _weighted_cur_build(A::Matrix{Float32}, P::Matrix{Float32}, roi, offset
                 memory_fraction, device_memory_bytes=max_memory_bytes,
                 primary_memory_bytes=isempty(gpus) || host_master ? nothing : memory.backend_budget-Int(q_bytes),
                 assembly=isempty(gpus) || host_master ? :host : :primary,
-                check_budget, reuse_dense_workspace=true, pipeline_packed)
+                check_budget, reuse_dense_workspace=true, pipeline_packed, resident_shards)
             S = factor.S
             return factor
         end
@@ -323,13 +324,24 @@ function _weighted_cur_build(A::Matrix{Float32}, P::Matrix{Float32}, roi, offset
 end
 
 function joint_weighted_cur_spatial_basis(times::AbstractMatrix{T}, fieldmap::AbstractVector{T},
-    bf::AbstractMatrix{T}, kspha_err::AbstractArray{T,3};
+    bf::AbstractMatrix{T}, kspha_err::AbstractArray{T,3}; kwargs...,
+) where {T<:AbstractFloat}
+    size(bf, 1) == length(fieldmap) || throw(DimensionMismatch("fieldmap and basis features differ"))
+    size(kspha_err) == (size(bf, 2), size(times)...) || throw(DimensionMismatch("residual coefficient layout"))
+    input_bytes = BigInt(sizeof(times)) + sizeof(fieldmap) + sizeof(bf) + sizeof(kspha_err)
+    return _weighted_cur_from_features(times, input_bytes; kwargs...) do
+        lowrank_phase_matrices(times, fieldmap, bf, kspha_err)
+    end
+end
+
+# Both input layouts use the same budget check, ROI definition and weighted fit.
+function _weighted_cur_from_features(features, times::AbstractMatrix{T}, input_bytes;
     epsilon_H::Real, arrayType::Type{<:AbstractArray}=Array, gpus::Vector{Int}=[0],
     host_master::Bool=false, rank_max::Int=128, seed::Int=1234, chunk_size::Int=4096,
     time_samples::Int=1024, space_samples::Int=512, roi_fraction::Real=0.01,
     roi_indices=nothing, fixed_rank=nothing, spatial_storage::Symbol=:dense,
     memory_fraction::Real=0.7, max_memory_bytes=nothing, max_seconds::Real=1800.0,
-    resident_host_bytes::Integer=0, kwargs...,
+    resident_host_bytes::Integer=0, host_budget_snapshot=nothing, kwargs...,
 ) where {T<:AbstractFloat}
     T === Float32 || throw(ArgumentError("weighted CUR construction requires Float32 physical inputs"))
     arrayType in (Array, CuArray) || throw(ArgumentError("weighted CUR construction supports Array or CuArray"))
@@ -341,17 +353,20 @@ function joint_weighted_cur_spatial_basis(times::AbstractMatrix{T}, fieldmap::Ab
     (arrayType !== CuArray || !isempty(gpus)) && allunique(projection_devices) && all(>=(0), projection_devices) ||
         throw(ArgumentError("W-CUR CUDA projection requires distinct, nonnegative GPU IDs"))
     memory = _weighted_cur_memory(projection_devices; memory_fraction, max_memory_bytes)
-    input_bytes = BigInt(sizeof(times)) + sizeof(fieldmap) + sizeof(bf) + sizeof(kspha_err)
+    if !isnothing(host_budget_snapshot)
+        # Early pinning runs concurrently. Charge those buffers once, against
+        # the host budget observed before the allocation task started.
+        (; host_available, host_budget) = host_budget_snapshot
+        memory = merge(memory, (; host_available, host_budget))
+    end
     2input_bytes + resident_host_bytes <= memory.host_budget || return _weighted_cur_report(;
         failure_reason=:memory_budget, epsilon_H, seed, rank_max, fixed_rank, memory,
         stages=Dict{Symbol,Float64}(), elapsed_s=(time_ns()-started)*1e-9,
         requested_time_samples=time_samples, requested_space_samples=space_samples)
     nt, nreadouts = size(times)
     nt > 0 && nreadouts > 0 || throw(ArgumentError("W-CUR requires nonempty readouts"))
-    size(bf, 1) == length(fieldmap) || throw(DimensionMismatch("fieldmap and basis features differ"))
-    size(kspha_err) == (size(bf, 2), nt, nreadouts) || throw(DimensionMismatch("residual coefficient layout"))
-    roi = isnothing(roi_indices) ? _weighted_cur_roi(fieldmap, roi_fraction) : roi_indices
-    A, P = lowrank_phase_matrices(times, fieldmap, bf, kspha_err)
+    A, P = features()
+    roi = isnothing(roi_indices) ? _weighted_cur_roi(view(P, :, 1), roi_fraction) : roi_indices
     offsets = collect(1:nt:nt*nreadouts+1)
     stages = Dict(:phase_features => (time_ns()-started)*1e-9)
     return _weighted_cur_build(A, P, roi, offsets; epsilon_H, gpus=projection_devices, host_master,

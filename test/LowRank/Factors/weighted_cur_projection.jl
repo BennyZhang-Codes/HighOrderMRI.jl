@@ -84,6 +84,64 @@
     end
 end
 
+@testset "Weighted CUR resident projection shards" begin
+    H = HighOrderMRI
+    rng = Xoshiro(6183)
+    P = randn(rng, Float32, 401, 5)
+    Acal = randn(rng, Float32, 11, 5)
+    co = randn(rng, ComplexF64, 11, 7)
+    nr = size(co, 2)
+    shards = H.projection_voxel_shards(size(P, 1), 2) # 192 rows and 209 with a partial scale block
+    ids = test_enabled("PACKED_EXECUTION") && CUDA.functional() ? test_gpus("0") : Int[]
+    for storage in (:dense, :packed24)
+        # Model two workers without querying CUDA. Each budget fits exactly.
+        cpu = H.projection_plan(size(P)..., size(Acal, 1), nr, Int[]; storage, assembly=:host,
+            chunk_size=64, memory_budget_bytes=1_000_000, memory_fraction=1.0,
+            primary_memory_bytes=nothing, device_memory_bytes=nothing)
+        @test isnothing(H._weighted_cur_shard_plan(cpu, P, nr))
+        scratch = cpu.input_bytes + cpu.chunk_size*cpu.row_bytes
+        device = [scratch + length(s)*size(P, 2)*sizeof(Float32) +
+            H.projection_storage_bytes(length(s), nr, storage) for s in shards]
+        host = cpu.host_peak_estimate + sizeof(P)
+        plan = merge(cpu, (; gpus=[0, 1], shards, primary_peak_estimate=scratch,
+            host_budget_bytes=host, primary_budget_bytes=device[1], device_budget_bytes=device))
+        resident = H._weighted_cur_shard_plan(plan, P, nr)
+        @test resident.host_peak_estimate == host
+        @test resident.primary_peak_estimate == device[1]
+        for limit in ((; host_budget_bytes=host-1), (; primary_budget_bytes=device[1]-1),
+                (; device_budget_bytes=[device[1], device[2]-1]))
+            @test isnothing(H._weighted_cur_shard_plan(merge(plan, limit), P, nr))
+        end
+
+        length(ids) >= 2 || continue
+        gpus = ids[1:2]
+        CUDA.device!(last(gpus)) do
+            caller = CUDA.device()
+            project(; kwargs...) = H.project_factors(P, Acal, co; gpus, storage, assembly=:host,
+                chunk_size=64, reuse_dense_workspace=true, kwargs...)
+            tiled = project()
+            fail = (gpu, _) -> gpu == last(gpus) && error("injected shard failure")
+            @test_throws CompositeException project(resident_shards=true, worker_hook=fail)
+            @test CUDA.device() == caller
+            retry = project(resident_shards=true, pipeline_packed=storage === :packed24)
+            @test retry.diagnostics.shard_resident
+            @test retry.diagnostics.assembly === :host_shards
+            @test retry.diagnostics.shard_ranges == shards
+            @test CUDA.device() == caller
+            fallback = project(resident_shards=true, device_memory_bytes=tiled.diagnostics.primary_peak_estimate)
+            @test !fallback.diagnostics.shard_resident
+            @test fallback.diagnostics.assembly === :host_tiled
+            if storage === :dense
+                @test retry.S == fallback.S == tiled.S
+            else
+                @test retry.S.payload == fallback.S.payload == tiled.S.payload
+                @test retry.S.scales == fallback.S.scales == tiled.S.scales
+            end
+            @test CUDA.device() == caller
+        end
+    end
+end
+
 @testset "Weighted CUR segmented Packed24 return" begin
     H = HighOrderMRI
     rng = Xoshiro(3058)

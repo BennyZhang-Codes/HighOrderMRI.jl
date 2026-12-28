@@ -16,7 +16,7 @@ and which intermediate results the workers must exchange.
 | Low-rank factorization by rSVD | Masked voxels | Workers split the spatial factors during setup. |
 | Reconstruction by coil | Receive channels | Each worker processes data from its assigned coils. |
 | Reconstruction by readout | Readouts | Each readout needs its own low-rank factors. |
-| Reconstruction by rank | Shared-basis columns | Workers sum their predicted signals for each coil before applying the adjoint. |
+| Reconstruction by rank | Shared-basis columns | For coils split across GPUs, workers combine their predicted signals before applying the adjoint. |
 
 Select [construction and solver distributions](/guide/multi-gpu) separately.
 Even when each rank shard fits, allow space on each device for data, image
@@ -89,7 +89,7 @@ The default channel split retains all coil maps on the primary device.
 With [local coil storage](/guide/multi-gpu#local-coil-storage), each
 worker holds just its assigned maps and the host holds the complete set.
 
-For the scheduled rank pipeline, let $b=\min(4,N_c)$ be the transfer
+For single-coil rank schedules, let $b=\min(4,N_c)$ be the transfer
 window and $s_g$ the maximum number of coils assigned to worker $g$
 in any one window. The page-locked
 host buffers occupy
@@ -98,7 +98,23 @@ $$
 8\left[bN_v+\left(b+\sum_g s_g\right)N\right]\ \text{bytes}.
 $$
 
-Each worker also holds $s_g$ coil and ADC vector pairs. Account for the
+Each worker also holds $s_g$ coil and ADC vector pairs.
+
+With [four-coil rank workers](/guide/accelerated-nufft#four-coil-rank-workers),
+each secondary GPU stores all $R$ columns of both factors. The primary GPU
+stores the columns it needs for the shared groups. Allow for four FFT grids
+per GPU, resident coil maps and pinned host buffers.
+When the forward operator writes to a GPU array, it first assembles the
+signal in a temporary host vector of `8 * nSam * nDyn * nCha` bytes.
+The normal product does not allocate this vector.
+
+Each sample contributes one ADC–tile pair for every output tile its
+interpolation stencil touches. For $P$ pairs, each GPU caches $12P$
+`Float32` coefficients ($48P$ bytes). The table must fit
+`coefficient_cache_bytes` and its coefficient count must fit in `Int32`
+even if the GPU has memory to spare.
+
+Account for the
 [interpolation tables](/guide/accelerated-nufft#rank-workers), FFT plans,
 solver vectors and any separate image or data copies. A successful
 construction budget check does not ensure that a complete solve fits.
