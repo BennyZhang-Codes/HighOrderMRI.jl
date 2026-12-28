@@ -1,8 +1,7 @@
 """
-Quality and first-run timing sweep for the 3D `HighOrderLowRankOp`.
+Quality and first-run timings for 3D Incremental Shared reconstruction.
 
-The saved `HighOrderOp_Kernel` reconstruction is loaded once as the reference;
-this script never constructs or runs `HighOrderOp_Kernel`.
+The reference is a saved Explicit reconstruction. This sweep loads it once.
 
 The default experiment consists of:
 
@@ -12,11 +11,11 @@ The default experiment consists of:
 * a timed tolerance sweep at `L_rank=6` for
   `shared_basis_tol = [5e-2, 2e-2, 1e-2, 5e-3]`.
 
-The `(L_rank=15, shared_basis_tol=1e-2)` result is shared by both sweeps, so
+The `(L_rank=6, shared_basis_tol=1e-2)` result is shared by both sweeps, so
 there are eleven unique timed configurations. Every successful configuration
 exports magnitude/phase NIfTI volumes, a magnitude mosaic, and a magnitude
 absolute-difference mosaic/NIfTI. All mosaics use the 99.9th percentile of the
-Kernel-reference magnitude as one fixed `vmax`.
+Explicit reference magnitude as one fixed `vmax`.
 
 Run from the repository root:
 
@@ -69,10 +68,10 @@ function parse_env_string_list(name::AbstractString, default::AbstractString)
 end
 
 const T = Float32
-const DEFAULT_DATA_FILE = "/home/jyzhang/Desktop/Julia_pkg/HighOrderMRI_Benchmark_Data/" *
-    "Data_meas_MID00109_FID08979_Spiral_1p0x1p0x1p0_220x220x160_3x2_int16_3p8ms_tr50_fa15_te10p0.mat"
-const DEFAULT_REFERENCE_FILE = "/home/jyzhang/Desktop/Julia_pkg/HighOrderMRI_Benchmark_Data/" *
-    "20260728_HighOrderOp_Kernel.mat"
+const DATA_ROOT = normpath(joinpath(@__DIR__, "..", "..", "..", "HighOrderMRI_Benchmark_Data"))
+const DEFAULT_DATA_FILE = joinpath(DATA_ROOT,
+    "Data_meas_MID00109_FID08979_Spiral_1p0x1p0x1p0_220x220x160_3x2_int16_3p8ms_tr50_fa15_te10p0.mat")
+const DEFAULT_REFERENCE_FILE = joinpath(DATA_ROOT, "20260728_HighOrderOp_Kernel.mat")
 
 const DATA_FILE = get(ENV, "HIGHORDER_3D_DATA", DEFAULT_DATA_FILE)
 const REFERENCE_FILE = get(ENV, "HIGHORDER_3D_REFERENCE", DEFAULT_REFERENCE_FILE)
@@ -125,6 +124,7 @@ function validate_3d_benchmark_run!(; extra=(;))
     start = time_ns()
     parameters = merge((
         experiment="3d_lowrank_sweep", precision=string(T), gpus=GPU_IDS,
+        benchmark_lowrank_settings(GPU_IDS)...,
         cg_iterations=CG_ITERATIONS, regularization=REGULARIZATION,
         recon_terms=RECON_TERMS, rsvd_seed=RSVD_SEED, rsvd_chunk=RSVD_CHUNK,
         rsvd_oversample=RSVD_OVERSAMPLE, shared_rank_max=SHARED_RANK_MAX,
@@ -283,7 +283,7 @@ function load_3d_dataset(path::AbstractString)
     times = T.(reshape(raw["datatime"], nSample, nDynamic))
 
     # First-order trajectories are stored in DCS. The CSM, field map, mask,
-    # Grid, and saved Kernel reconstruction use RPS image coordinates.
+    # Grid, and saved Explicit reconstruction use RPS image coordinates.
     R_DCS2RPS = T.(transpose(geo.R_RPS_DCS))
     k_dcs = @view kspha_model[2:4, :, :]
     k_rps = reshape(
@@ -481,9 +481,6 @@ end
 # -----------------------------------------------------------------------------
 
 function build_lowrank_operator(dataset, rank::Int, tol::Real)
-    distribution = length(GPU_IDS) > 1 ? :voxel : :single
-    normal_distribution = length(GPU_IDS) > 1 ? :channel : :single
-
     return HighOrderLowRankOp(
         dataset.grid,
         copy(dataset.kspha),
@@ -500,10 +497,9 @@ function build_lowrank_operator(dataset, rank::Int, tol::Real)
         rsvd_oversample=RSVD_OVERSAMPLE,
         rsvd_finalize=:gram,
         rsvd_backend=:kernel,
-        rsvd_distribution=distribution,
+        benchmark_lowrank_options(GPU_IDS)...,
         shared_rank_max=SHARED_RANK_MAX,
         shared_basis_tol=T(tol),
-        normal_distribution=normal_distribution,
         nfft_center_correction=NFFT_CENTER_CORRECTION,
         verbose=VERBOSE,
     )
@@ -521,9 +517,9 @@ function warmup!(dataset)
         op = build_lowrank_operator(dataset, WARMUP_RANK, RANK_SWEEP_TOL)
         CUDA.device!(first(GPU_IDS))
         x = recon_HOOp(op, dataset.data, dataset.weight, dataset.rec_params)
-        require_reconstruction(x, "3D LowRank warmup")
+        require_reconstruction(x, "3D Incremental Shared warmup")
     finally
-        release_benchmark_backend!(op)
+        isnothing(op) || close(op)
         op = nothing
         GC.gc(true)
     end
@@ -566,7 +562,7 @@ function benchmark_configuration(
 
     try
         @info(
-            "3D LowRank configuration",
+            "3D Incremental Shared configuration",
             config_index,
             total_configs,
             config_id=config.config_id,
@@ -638,14 +634,14 @@ function benchmark_configuration(
         status = "error"
         error_message = error_string(err, catch_backtrace())
         @error(
-            "3D LowRank configuration failed",
+            "3D Incremental Shared configuration failed",
             config_id=config.config_id,
             L_rank=config.L_rank,
             shared_basis_tol=config.shared_basis_tol,
             error_message,
         )
     finally
-        release_benchmark_backend!(op)
+        isnothing(op) || close(op)
         op = nothing
         GC.gc(true)
     end
@@ -665,8 +661,7 @@ function benchmark_configuration(
         rsvd_oversample=RSVD_OVERSAMPLE,
         rsvd_finalize="gram",
         rsvd_backend="kernel",
-        rsvd_distribution=length(GPU_IDS) > 1 ? "voxel" : "single",
-        normal_distribution=length(GPU_IDS) > 1 ? "channel" : "single",
+        benchmark_lowrank_settings(GPU_IDS)...,
         operator_setup_s=operator_setup_s,
         cg_recon_s=cg_recon_s,
         total_s=total_s,
@@ -858,7 +853,7 @@ function run_3d_sweep!()
         "Set HIGHORDER_3D_DATA to override it.",
     )
     isfile(REFERENCE_FILE) || error(
-        "Kernel reference file was not found: $REFERENCE_FILE\n" *
+        "Explicit reference file was not found: $REFERENCE_FILE\n" *
         "Set HIGHORDER_3D_REFERENCE to override it.",
     )
 
@@ -881,7 +876,7 @@ function run_3d_sweep!()
     )
     all(isfinite, x_reference) || throw(DomainError(
         nothing,
-        "Kernel reference contains non-finite values",
+        "Explicit reference contains non-finite values",
     ))
 
     reference_vmax = quantile(
@@ -929,7 +924,7 @@ function run_3d_sweep!()
     completed_ids = Set(String(row.config_id) for row in rows)
 
     @info(
-        "Starting 3D LowRank sweep",
+        "Starting 3D Incremental Shared sweep",
         total_unique_configurations=length(configs),
         configurations_selected_for_this_process=length(configs_to_execute),
         already_completed=length(completed_ids),
@@ -960,7 +955,7 @@ function run_3d_sweep!()
 
     successful = count(row -> row.status == "ok", rows)
     failed = count(row -> row.status != "ok", rows)
-    println("\n3D LowRank sweep complete")
+    println("\n3D Incremental Shared sweep complete")
     println("Run directory: $RUN_DIR")
     println("Successful configurations: $successful")
     println("Failed configurations: $failed")

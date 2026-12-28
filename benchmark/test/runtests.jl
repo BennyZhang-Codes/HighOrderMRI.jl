@@ -6,6 +6,21 @@ using Random
 
 include(joinpath(@__DIR__, "..", "common", "benchmark_utils.jl"))
 
+@testset "Benchmark methods and layouts" begin
+    @test benchmark_method_name(:kernel) == "Explicit"
+    @test benchmark_method_name(:lowrank) == "Incremental Shared"
+    @test benchmark_method_name("W-CUR") == "W-CUR"
+    @test_throws ArgumentError benchmark_method_name(:unknown)
+    @test_throws ArgumentError benchmark_lowrank_options(Int[])
+    @test benchmark_lowrank_options([2]) ==
+        (method=:incremental_shared, rsvd_distribution=:single, normal_distribution=:single)
+    @test benchmark_lowrank_options([2, 4]) ==
+        (method=:incremental_shared, rsvd_distribution=:voxel, normal_distribution=:channel)
+    for ids in ([2], [2, 4])
+        @test values(benchmark_lowrank_settings(ids)) == string.(values(benchmark_lowrank_options(ids)))
+    end
+end
+
 @testset "CSV checkpoint records" begin
     @test parse_benchmark_csv_record("a,\"2,4,6\",\"quoted \"\"text\"\"\",true,") ==
         ["a", "2,4,6", "quoted \"text\"", "true", ""]
@@ -30,7 +45,7 @@ end
 @testset "Run provenance and recovery" begin
     mktempdir() do directory
         source = joinpath(directory, "source")
-        for subdirectory in ("src", "MRIGeometry/src", "benchmark/common", "benchmark/run")
+        for subdirectory in ("src", "ext", "MRIGeometry/src", "benchmark/common", "benchmark/run")
             mkpath(joinpath(source, subdirectory))
         end
         kernel = joinpath(source, "src", "kernel.jl")
@@ -63,6 +78,10 @@ end
         write(kernel, "changed source\n")
         @test_throws ArgumentError validate_benchmark_run!(output, contract())
         write(kernel, "original source\n")
+        extension = joinpath(source, "ext", "backend.jl")
+        write(extension, "new extension")
+        @test_throws ArgumentError validate_benchmark_run!(output, contract())
+        rm(extension)
         write(script, "changed driver\n")
         @test_throws ArgumentError validate_benchmark_run!(output, contract())
         write(script, "original driver\n")
@@ -123,6 +142,13 @@ end
     root = normpath(joinpath(@__DIR__, ".."))
     project = TOML.parsefile(joinpath(root, "Project.toml"))
     @test project["sources"]["HighOrderMRI"]["path"] == ".."
+    package = TOML.parsefile(joinpath(root, "..", "Project.toml"))
+    manifest = TOML.parsefile(joinpath(root, "Manifest.toml"))
+    entry = only(manifest["deps"]["HighOrderMRI"])
+    @test entry["path"] == ".."
+    @test entry["version"] == package["version"]
+    @test Set(entry["deps"]) == Set(keys(package["deps"]))
+    @test entry["extensions"] == package["extensions"]
     for name in ("MAT", "CSV", "NIfTI", "NFFT", "CUDA", "HighOrderMRI")
         @test haskey(project["deps"], name)
         @test !isnothing(Base.find_package(name))

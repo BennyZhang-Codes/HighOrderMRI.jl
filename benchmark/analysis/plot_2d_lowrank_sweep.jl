@@ -1,5 +1,5 @@
 """
-Visualize a 2D single-shot local-low-rank sweep.
+Plot the local rank sweep for single-shot 2D Incremental Shared reconstruction.
 
 The corresponding run fixes `shared_basis_tol = 0` and rSVD oversampling to
 five. Figures therefore compare local rank and rSVD seed only.
@@ -187,7 +187,7 @@ function save_rank_summary_figure(outpath::AbstractString, summaries)
     ax.set_yscale("log")
     ax.set_xticks(ranks)
     ax.set_xlabel(L"L_{rank}", fontsize=fontsize_label, color=color_label, labelpad=pad_label)
-    ax.set_ylabel("Error vs. Kernel", fontsize=fontsize_label, color=color_label, labelpad=pad_label)
+    ax.set_ylabel("Error vs. Explicit", fontsize=fontsize_label, color=color_label, labelpad=pad_label)
     ax.legend(loc="center left", bbox_to_anchor=(-0.05, 1.08), fontsize=fontsize_legend, labelcolor=color_label, ncols=2, frameon=false, handlelength=1, handletextpad=0.3, columnspacing=0.7, labelspacing=0.2)
 
     ax = axs[1, 2]
@@ -195,7 +195,7 @@ function save_rank_summary_figure(outpath::AbstractString, summaries)
     ax.set_xticks(ranks)
     ax.set_ylim(0, 1.01)
     ax.set_xlabel(L"L_{rank}", fontsize=fontsize_label, color=color_label, labelpad=pad_label)
-    ax.set_ylabel("SSIM vs. Kernel", fontsize=fontsize_label, color=color_label, labelpad=pad_label)
+    ax.set_ylabel("SSIM vs. Explicit", fontsize=fontsize_label, color=color_label, labelpad=pad_label)
     ax.legend(loc="center left", bbox_to_anchor=(-0.05, 1.08), fontsize=fontsize_legend, labelcolor=color_label, ncols=1, frameon=false, handlelength=1, handletextpad=0.3, columnspacing=0.7, labelspacing=0.2)
 
     ax = axs[1, 3]
@@ -243,7 +243,7 @@ function save_seed_stability_figure(outpath::AbstractString, runs)
         ax.set_yscale("log")
         ax.set_xticks(ranks)
         ax.set_xlabel(L"L_{rank}", fontsize=fontsize_label, color=color_label, labelpad=pad_label)
-        ax.set_ylabel("Magnitude NRMSE vs. Kernel", fontsize=fontsize_label, color=color_label, labelpad=pad_label)
+        ax.set_ylabel("Magnitude NRMSE vs. Explicit", fontsize=fontsize_label, color=color_label, labelpad=pad_label)
         ax.legend(loc="center left", bbox_to_anchor=(-0.05, 1.08), fontsize=fontsize_legend, labelcolor=color_label, ncols=min(length(seeds), 3), frameon=false, handlelength=1, handletextpad=0.3, columnspacing=0.7, labelspacing=0.2)
     end
 
@@ -263,7 +263,7 @@ function visualize_sweep!(run_dir::AbstractString=resolve_run_directory())
         save_rank_summary_figure(outpath, read_csv_rows(joinpath(run_dir, "summary_by_rank.csv"))),
         save_seed_stability_figure(outpath, read_csv_rows(joinpath(run_dir, "runs.csv"))),
     )
-    println("\nSaved local-low-rank sweep figures:")
+    println("\nSaved Incremental Shared rank sweep figures:")
     foreach(path -> println("  $path"), paths)
     SHOW_FIGURES && show()
     return paths

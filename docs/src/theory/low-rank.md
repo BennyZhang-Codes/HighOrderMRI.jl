@@ -1072,9 +1072,15 @@ $$
 \sum_c|w_{uc}|^2|C_{vc}|^2.
 $$
 
+On the benchmark branch, the optional `encoding_weights` in
+[`recon_HOOp`](/reference/recon-hoop) supply a factor $f_u$ shared by all coils.
+The default is $f_u=1$.
+Each row's contribution to the squared encoding error is then multiplied by
+$|f_u|^2$. Equivalently, replace $w_{uc}$ by $w_{uc}f_u$ in the formula above.
+The measured data retain the original weights.
+
 Thus a global H tolerance is an unweighted average, whereas encoding error
-depends on coil and data weights. Additional encoding-only row factors add
-their squared moduli to this expression. With unit weights and
+depends on coil sensitivities and row weights. With $|w_{uc}f_u|=1$ and
 $\sum_c|C_{vc}|^2=1$ at every voxel, relative encoding Frobenius error equals
 $e_H$ for exact Fourier encoding. This equality does not include NFFT error
 or imply the same relative error on every object or ROI.
@@ -1083,6 +1089,7 @@ An illustrative inverse-problem bound makes the remaining dependence explicit.
 Consider converged linear Tikhonov solutions minimizing
 $\|Bx-d\|_2^2+\lambda\|x\|_2^2$, with the same $d=Wy$ and $\lambda>0$:
 $x$ uses $B=WA$, and $\widehat x$ uses $\widehat B=B+\Delta B$.
+When present, the row factors are included in both $A$ and $\widehat A$.
 Defining $r=d-Bx$, the normal equations give
 
 $$

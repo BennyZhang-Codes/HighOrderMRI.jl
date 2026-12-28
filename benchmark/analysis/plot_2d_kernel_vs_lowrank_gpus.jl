@@ -3,9 +3,9 @@ Plot the output of `run_2d_kernel_vs_lowrank_gpus.jl`.
 
 The 1 × 3 summary figure contains:
 
-1. Kernel and LowRank total time versus GPU count;
-2. multi-GPU reconstruction speedup versus the baseline GPU count;
-3. LowRank speedup over Kernel for setup, reconstruction, and total time.
+1. Explicit and Incremental Shared total time versus GPU count.
+2. Reconstruction speedup relative to the baseline GPU count.
+3. Incremental Shared speedup over Explicit for setup, reconstruction and total time.
 
 Usage:
 
@@ -16,6 +16,7 @@ Usage:
 using CSV
 using PyPlot
 
+include(joinpath(@__DIR__, "..", "common", "benchmark_utils.jl"))
 
 # -----------------------------------------------------------------------------
 # Configuration
@@ -24,7 +25,6 @@ using PyPlot
 # Leave empty to automatically use the newest benchmark directory under
 # `SWEEP_RESULTS_ROOT`. A command-line path overrides this value.
 const SWEEP_RUN_DIR = ""
-# const SWEEP_RUN_DIR = raw"E:\HighOrderMRI\benchmark\results\2d_kernel_lowrank_gpus_xxx"
 
 const SWEEP_RESULTS_ROOT = normpath(joinpath(@__DIR__, "..", "results"))
 const FIG_DPI = 900
@@ -68,10 +68,7 @@ float_values(rows, name::Symbol) = Float64[getproperty(row, name) for row in row
 float_stds(rows, name::Symbol) = Float64[valid_number(getproperty(row, name)) ? getproperty(row, name) : 0.0 for row in rows]
 
 function newest_run_directory(root::AbstractString)
-    isdir(root) || throw(ArgumentError("Results root does not exist: $root"))
-    candidates = filter(path -> isdir(path) && startswith(basename(path), "2d_kernel_lowrank_gpus_"), readdir(root; join=true))
-    isempty(candidates) && throw(ArgumentError("No 2D Kernel/LowRank GPU-scaling directory found under $root"))
-    return candidates[argmax(mtime.(candidates))]
+    return newest_benchmark_directory(root, "2d_kernel_lowrank_gpus_", ("summary.csv", "comparison.csv"))
 end
 
 function resolve_run_directory()
@@ -87,7 +84,8 @@ end
 
 function method_rows(summary, method::AbstractString)
     names = (:recon_mean_s, :total_mean_s, :recon_speedup_vs_baseline)
-    rows = [row for row in summary if row.method == method && all(name -> valid_number(getproperty(row, name)), names)]
+    rows = [row for row in summary if row.method isa AbstractString &&
+        benchmark_method_name(row.method) == method && all(name -> valid_number(getproperty(row, name)), names)]
     sort!(rows; by=row -> row.gpu_count)
     return rows
 end
@@ -151,19 +149,19 @@ end
 # -----------------------------------------------------------------------------
 
 function save_gpu_summary_figure(outpath::AbstractString, summary, comparison)
-    kernel = method_rows(summary, "HighOrderOp_Kernel")
-    lowrank = method_rows(summary, "HighOrderLowRankOp")
-    isempty(kernel) && throw(ArgumentError("No successful Kernel summary rows"))
-    isempty(lowrank) && throw(ArgumentError("No successful LowRank summary rows"))
+    kernel = method_rows(summary, "Explicit")
+    lowrank = method_rows(summary, "Incremental Shared")
+    isempty(kernel) && throw(ArgumentError("No successful Explicit summary rows"))
+    isempty(lowrank) && throw(ArgumentError("No successful Incremental Shared summary rows"))
 
     sort!(comparison; by=row -> row.gpu_count)
     gpu_counts = Int[row.gpu_count for row in kernel]
     gpu_counts == Int[row.gpu_count for row in lowrank] == Int[row.gpu_count for row in comparison] ||
-        throw(ArgumentError("Kernel, LowRank, and comparison GPU counts do not match"))
+        throw(ArgumentError("Explicit, Incremental Shared and comparison GPU counts do not match"))
 
     lowrank_rank = Int(first(comparison).lowrank_rank)
-    kernel_label = "Kernel"
-    lowrank_label = "LowRank (L = $lowrank_rank)"
+    kernel_label = "Explicit"
+    lowrank_label = "Incremental Shared (L = $lowrank_rank)"
 
     fig, axs = plt.subplots(nrows=1, ncols=3, figsize=(figure_width, figure_height), facecolor=color_facecolor, squeeze=false)
     foreach(ax -> style_axis!(ax, gpu_counts), axs)
@@ -190,7 +188,7 @@ function save_gpu_summary_figure(outpath::AbstractString, summary, comparison)
     plot_line!(ax, gpu_counts, float_values(comparison, :lowrank_speedup_vs_kernel_total); color=color_3, marker="^", label="Total")
     ax.axhline(1.0; color=color_reference, linestyle="--", linewidth=linewidth, zorder=0)
     ax.set_xlabel("Number of GPUs", fontsize=fontsize_label, color=color_label, labelpad=pad_label)
-    ax.set_ylabel("Kernel time / LowRank time", fontsize=fontsize_label, color=color_label, labelpad=pad_label)
+    ax.set_ylabel("Explicit time / Incremental Shared time", fontsize=fontsize_label, color=color_label, labelpad=pad_label)
     add_legend!(ax; ncols=3)
 
     fig.align_ylabels()

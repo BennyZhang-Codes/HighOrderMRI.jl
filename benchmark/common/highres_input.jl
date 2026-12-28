@@ -61,7 +61,7 @@ function prepare_highres_benchmark!()
     sequence = lowercase(get(ENV, "HIGHORDER_HIGHRES_SEQUENCE", "spiral"))
     sequence in ("spiral", "epi") || throw(ArgumentError("HIGHORDER_HIGHRES_SEQUENCE must be spiral or epi"))
     source_root = get(ENV, "HIGHORDER_HIGHRES_SOURCE_ROOT",
-        "/home/jyzhang/Desktop/pulseq/20250814_Terra_generalStitch/data/invivo")
+        joinpath(homedir(), "Desktop", "pulseq", "20250814_Terra_generalStitch", "data", "invivo"))
     filename = sequence == "spiral" ?
         "7T_Spiral_0p5_400_r4_seg16_max49.mat" : "7T_EPI_0p5_400_r5_pf0p75_seg13.mat"
     source_file = get(ENV, "HIGHORDER_HIGHRES_SOURCE", joinpath(source_root, filename))

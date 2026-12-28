@@ -1,5 +1,5 @@
 """
-Benchmark `HighOrderOp_Kernel` versus `HighOrderLowRankOp` while sweeping the
+Benchmark Explicit versus Incremental Shared while sweeping the
 number of GPUs on the same 2D dataset.
 
 Default experiment:
@@ -7,7 +7,7 @@ Default experiment:
   * GPU pool:       4,5,6,7
   * GPU counts:     1,2,3,4 (prefixes of the GPU pool)
   * repeats:        5 per method and GPU count
-  * LowRank rank:   25
+  * Local rSVD rank:   25
   * rSVD oversample: 5
   * shared-basis tolerance: 0 (do not compress rank 25 further)
 
@@ -41,6 +41,7 @@ arrays remain valid for every tested configuration.
 
 using HighOrderMRI
 using AbstractNFFTs
+using NFFT
 using CUDA
 using Dates
 using LinearAlgebra
@@ -68,8 +69,7 @@ const T = Float32
 const DATA_FILE = get(
     ENV,
     "HIGHORDER_BENCHMARK_DATA",
-    "/home/jyzhang/Desktop/Julia_pkg/HighOrderMRI-benchmark/demo/7T_2D_Spiral_1p0_200_r4.mat",
-    # "/home/jyzhang/Desktop/Julia_pkg/HighOrderMRI-benchmark/demo/7T_2D_EPI_1p0_200_r4.mat",
+    normpath(joinpath(@__DIR__, "..", "..", "demo", "7T_2D_Spiral_1p0_200_r4.mat")),
 )
 const OUTPUT_ROOT = normpath(joinpath(@__DIR__, "..", "results"))
 
@@ -143,6 +143,7 @@ isfile(DATA_FILE) || error(
     "Set HIGHORDER_BENCHMARK_DATA to the 2D MAT-file path.",
 )
 
+AbstractNFFTs.set_active_backend!(NFFT.backend())
 @info "Loading 2D GPU-scaling benchmark dataset" DATA_FILE GPU_POOL GPU_COUNTS N_REPEATS LOWRANK_RANK CG_ITERATIONS NFFT_CENTER_CORRECTION
 
 raw = matread(DATA_FILE)
@@ -231,6 +232,7 @@ function build_kernel_operator(gpu_ids::AbstractVector{<:Integer})
         copy(kspha_model),
         T.(datatime);
         implementation=:kernel,
+        backend=:legacy,
         fieldmap=fieldmap_model,
         csm=csm_model,
         mask=mask_model,
@@ -243,9 +245,6 @@ function build_kernel_operator(gpu_ids::AbstractVector{<:Integer})
 end
 
 function build_lowrank_operator(gpu_ids::AbstractVector{<:Integer})
-    distribution = length(gpu_ids) > 1 ? :voxel : :single
-    normal_distribution = length(gpu_ids) > 1 ? :channel : :single
-
     return HighOrderLowRankOp(
         grid,
         copy(kspha_model),
@@ -262,10 +261,9 @@ function build_lowrank_operator(gpu_ids::AbstractVector{<:Integer})
         rsvd_oversample=RSVD_OVERSAMPLE,
         rsvd_finalize=:gram,
         rsvd_backend=:kernel,
-        rsvd_distribution=distribution,
+        benchmark_lowrank_options(gpu_ids)...,
         shared_rank_max=SHARED_RANK_MAX,
         shared_basis_tol=SHARED_BASIS_TOL,
-        normal_distribution=normal_distribution,
         nfft_center_correction=NFFT_CENTER_CORRECTION,
         verbose=false,
     )
@@ -276,11 +274,6 @@ function build_operator(method::Symbol, gpu_ids::AbstractVector{<:Integer})
     method === :lowrank && return build_lowrank_operator(gpu_ids)
     throw(ArgumentError("Unknown benchmark method: $method"))
 end
-
-method_name(method::Symbol) = method === :kernel ? "HighOrderOp_Kernel" :
-                              method === :lowrank ? "HighOrderLowRankOp" :
-                              throw(ArgumentError("Unknown benchmark method: $method"))
-
 
 # -----------------------------------------------------------------------------
 # Timing and warmup
@@ -294,16 +287,16 @@ end
 
 function warmup_configuration!(method::Symbol, gpu_ids::AbstractVector{<:Integer})
     op = nothing
-    @info "Warmup" method=method_name(method) gpu_count=length(gpu_ids) gpu_ids=join(gpu_ids, ',')
+    @info "Warmup" method=benchmark_method_name(method) gpu_count=length(gpu_ids) gpu_ids=join(gpu_ids, ',')
     try
         CUDA.device!(first(gpu_ids))
         op = build_operator(method, gpu_ids)
         CUDA.device!(first(gpu_ids))
-        x = recon_HOOp(op, data, weight, rec_params)
-        require_reconstruction(x, "$(method_name(method)) warmup")
+        x = recon_benchmark(op, data, weight, rec_params)
+        require_reconstruction(x, "$(benchmark_method_name(method)) warmup")
         synchronize_gpus!(gpu_ids)
     finally
-        release_benchmark_backend!(op)
+        isnothing(op) || close(op)
         op = nothing
         GC.gc(true)
     end
@@ -354,10 +347,10 @@ function benchmark_once(
         CUDA.device!(first(gpu_ids))
 
         x, recon_s = elapsed_seconds(
-            () -> recon_HOOp(op, data, weight, rec_params),
+            () -> recon_benchmark(op, data, weight, rec_params),
             gpu_ids,
         )
-        x = require_reconstruction(x, "$(method_name(method)) reconstruction")
+        x = require_reconstruction(x, "$(benchmark_method_name(method)) reconstruction")
         total_s = setup_s + recon_s
         shared_rank = method === :lowrank ? size(op.basis, 2) : missing
         x_host = Array(x)
@@ -365,11 +358,11 @@ function benchmark_once(
     catch err
         status = "error"
         error_message = error_string(err, catch_backtrace())
-        @error "2D GPU-scaling benchmark configuration failed" method=method_name(method) gpu_count gpu_ids repeat_id error_message
+        @error "2D GPU-scaling benchmark configuration failed" method=benchmark_method_name(method) gpu_count gpu_ids repeat_id error_message
         CONTINUE_ON_ERROR || rethrow()
     finally
         CUDA.device!(first(gpu_ids))
-        release_benchmark_backend!(op)
+        isnothing(op) || close(op)
         op = nothing
         GC.gc(true)
         CUDA.device!(first(GPU_POOL))
@@ -378,7 +371,7 @@ function benchmark_once(
     row = (
         status=status,
         error=error_message,
-        method=method_name(method),
+        method=benchmark_method_name(method),
         gpu_count=gpu_count,
         gpu_ids=join(gpu_ids, ','),
         repeat=repeat_id,
@@ -455,7 +448,7 @@ function summarize_group(method::String, gpu_count::Int, rows)
         total_median_s=safe_median(total),
         total_min_s=safe_minimum(total),
         total_max_s=safe_maximum(total),
-        configured_rank=method == "HighOrderLowRankOp" ? LOWRANK_RANK : missing,
+        configured_rank=method == benchmark_method_name(:lowrank) ? LOWRANK_RANK : missing,
         shared_rank_mean=safe_mean(shared_rank),
         shared_rank_std=safe_std(shared_rank),
         shared_rank_min=safe_minimum(shared_rank),
@@ -505,8 +498,8 @@ function add_scaling_metrics(summary_rows)
 end
 
 function compute_quality_rows(final_reconstructions, summary_rows)
-    kernel_name = "HighOrderOp_Kernel"
-    lowrank_name = "HighOrderLowRankOp"
+    kernel_name = benchmark_method_name(:kernel)
+    lowrank_name = benchmark_method_name(:lowrank)
     baseline_kernel = get(
         final_reconstructions,
         (kernel_name, BASE_GPU_COUNT),
@@ -566,8 +559,8 @@ function compute_quality_rows(final_reconstructions, summary_rows)
 end
 
 function build_comparison_rows(summary_rows, quality_rows)
-    kernel_name = "HighOrderOp_Kernel"
-    lowrank_name = "HighOrderLowRankOp"
+    kernel_name = benchmark_method_name(:kernel)
+    lowrank_name = benchmark_method_name(:lowrank)
     rows = NamedTuple[]
 
     for gpu_count in GPU_COUNTS
@@ -657,7 +650,7 @@ function run_gpus_benchmark!()
             for method in method_order
                 execution_order += 1
                 gpu_ids = gpu_ids_for_count(gpu_count)
-                @info "Timed 2D GPU-scaling run" method=method_name(method) gpu_count gpu_ids=join(gpu_ids, ',') repeat_id execution_order total_executions=2 * length(GPU_COUNTS) * N_REPEATS
+                @info "Timed 2D GPU-scaling run" method=benchmark_method_name(method) gpu_count gpu_ids=join(gpu_ids, ',') repeat_id execution_order total_executions=2 * length(GPU_COUNTS) * N_REPEATS
 
                 row, x_host = benchmark_once(
                     method,
@@ -680,12 +673,12 @@ function run_gpus_benchmark!()
     raw_summary_rows = NamedTuple[]
     for gpu_count in GPU_COUNTS
         push!(raw_summary_rows, summarize_group(
-            "HighOrderOp_Kernel",
+            benchmark_method_name(:kernel),
             gpu_count,
             runs,
         ))
         push!(raw_summary_rows, summarize_group(
-            "HighOrderLowRankOp",
+            benchmark_method_name(:lowrank),
             gpu_count,
             runs,
         ))
@@ -699,16 +692,16 @@ function run_gpus_benchmark!()
     write_csv(quality_path, quality_rows)
     write_csv(comparison_path, comparison_rows)
 
-    println("\n2D Kernel vs LowRank GPU-scaling benchmark complete")
+    println("\n2D Explicit vs Incremental Shared GPU-scaling benchmark complete")
     println("Run directory: $run_dir")
     println("Repeats per method/configuration: $N_REPEATS")
-    println("LowRank rank: $LOWRANK_RANK")
+    println("Local rSVD rank: $LOWRANK_RANK")
     println()
     @printf(
         "%-6s %-14s %-14s %-14s %-14s %-10s\n",
         "GPUs",
-        "Kernel recon",
-        "LowRank recon",
+        "Explicit recon",
+        "Shared recon",
         "LR/K speedup",
         "LR NRMSE",
         "LR SSIM",

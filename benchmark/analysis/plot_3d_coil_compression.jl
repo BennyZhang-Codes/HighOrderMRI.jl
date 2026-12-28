@@ -3,13 +3,13 @@ Plot the summary produced by `sweep_3d_coil_compression.jl`.
 
 Usage:
 
-    /home/jyzhang/julia/julia-1.12.7/bin/julia --project=benchmark \
+    julia --project=benchmark \
         benchmark/analysis/plot_3d_coil_compression.jl \
         benchmark/results/3d_coil_compression_<timestamp>
 
 With no command-line path, the newest matching result directory is used.
-The plotted total time is coil reconfiguration plus `recon_HOOp`; the common
-coil-independent LowRank phase-basis setup is reported separately in the CSV.
+The plotted time includes coil reconfiguration and `recon_HOOp`. The CSV
+reports the one-time cost of building the Incremental Shared basis separately.
 """
 
 using PyPlot
@@ -166,11 +166,11 @@ function plot_3d_coil_compression!(
         linewidth=linewidth_plot,
         elinewidth=linewidth_errorbar,
         capsize=capsize_errorbar,
-        label="LowRank",
+        label="Incremental Shared",
     )
     axes[1].set_yscale("log")
     axes[1].set_ylabel(
-        "Magnitude NRMSE vs.\nKernel reference",
+        "Magnitude NRMSE vs.\nExplicit reference",
         fontsize=fontsize_label,
         labelpad=pad_label,
     )
@@ -191,7 +191,7 @@ function plot_3d_coil_compression!(
         linewidth=linewidth_plot,
         elinewidth=linewidth_errorbar,
         capsize=capsize_errorbar,
-        label="LowRank",
+        label="Incremental Shared",
     )
     ssim_min = minimum(ssim .- ssim_std)
     ssim_max = maximum(ssim .+ ssim_std)
@@ -219,11 +219,11 @@ function plot_3d_coil_compression!(
         linewidth=linewidth_plot,
         elinewidth=linewidth_errorbar,
         capsize=capsize_errorbar,
-        label="LowRank",
+        label="Incremental Shared",
     )
     time_min = minimum(total_time .- total_time_std)
     time_max = maximum(total_time .+ total_time_std)
-    time_span = max(time_max - time_min, eps(max(abs(time_max), 1.0)))
+    time_span = time_max > time_min ? time_max - time_min : max(0.1 * time_max, 1e-3)
     time_padding = 0.1 * time_span
     axes[3].set_ylim(max(0.0, time_min - time_padding), time_max + time_padding)
     axes[3].set_ylabel(

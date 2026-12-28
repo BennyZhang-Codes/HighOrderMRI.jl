@@ -43,10 +43,45 @@ function elapsed_seconds(f::F, gpu_ids::AbstractVector{<:Integer}) where {F}
     return value, (time_ns() - t0) * 1e-9
 end
 
-"""Release only the cached LowRank normal backend; never close an operator generically."""
-function release_benchmark_backend!(op)
-    op isa HighOrderLowRankOp && release_highorder_normal_backend!(op)
-    return nothing
+function benchmark_method_name(method::Symbol)
+    method === :kernel && return "Explicit"
+    method === :lowrank && return "Incremental Shared"
+    throw(ArgumentError("Unknown benchmark method: $method"))
+end
+
+# Historical summary files used implementation names for these two presets.
+function benchmark_method_name(name::AbstractString)
+    name in ("HighOrderOp_Kernel", "HighOrderKernelOp") && return benchmark_method_name(:kernel)
+    name == "HighOrderLowRankOp" && return benchmark_method_name(:lowrank)
+    return name
+end
+
+"""Keep the historical Incremental Shared layout explicit on one or more GPUs."""
+function benchmark_lowrank_options(gpu_ids)
+    isempty(gpu_ids) && throw(ArgumentError("gpu_ids must contain at least one device"))
+    distributed = length(gpu_ids) > 1
+    return (
+        method=:incremental_shared,
+        rsvd_distribution=distributed ? :voxel : :single,
+        normal_distribution=distributed ? :channel : :single,
+    )
+end
+
+function benchmark_lowrank_settings(gpu_ids)
+    options = benchmark_lowrank_options(gpu_ids)
+    return (
+        lowrank_method=string(options.method),
+        rsvd_distribution=string(options.rsvd_distribution),
+        normal_distribution=string(options.normal_distribution),
+    )
+end
+
+"""Include host input conversion in the legacy CUDA kernel's reconstruction time."""
+function recon_benchmark(op, data, weight, params)
+    if op isa HighOrderExplicitOp && op.Mv isa Vector
+        return recon_HOOp(op, Array(data), Array(weight), params)
+    end
+    return recon_HOOp(op, data, weight, params)
 end
 
 """Fail at the reconstruction boundary rather than in a later metric."""
@@ -64,31 +99,12 @@ function gpu_free_memory_mib(gpu_ids::AbstractVector{<:Integer})
     return join(snapshot, ";")
 end
 
-"""Restore the CUDA device owning persistent arrays before applying `op`."""
-function activate_operator_device!(op)
-    storage = if op isa HighOrderLowRankOp
-        op.q
-    elseif op isa HighOrderExplicitOp
-        op.Mv
-    else
-        nothing
-    end
-    storage isa CuArray && CUDA.device!(CUDA.deviceid(CUDA.device(storage)))
-    return nothing
-end
-
 function weighted_residual(op, x, data, weight)
-    activate_operator_device!(op)
-
-    # This is a diagnostic outside the timed region.  Operators may return a
-    # host vector (Kernel) or a CuArray (LowRank), while benchmark data lives
-    # on the primary GPU.  Keep the operator application storage-consistent,
-    # then perform the scalar residual calculation entirely on the host.
+    # Solver vectors can live on the primary GPU even when Q is stored on the host.
     x_input = vec(x)
-    storage = op isa HighOrderLowRankOp ? op.q :
-              op isa HighOrderExplicitOp ? op.Mv : nothing
-    if storage isa CuArray && !(x_input isa CuArray)
-        x_input = CuArray(x_input)
+    if op.Mv isa CuArray
+        CUDA.device!(CUDA.device(op.Mv))
+        x_input isa CuArray || (x_input = CuArray(x_input))
     end
 
     predicted = Array(op * x_input)
@@ -194,7 +210,7 @@ function benchmark_run_contract(inputs::NamedTuple, parameters::NamedTuple;
         ))
     end
     source_files = String[]
-    for directory in ("src", joinpath("MRIGeometry", "src"),
+    for directory in ("src", "ext", joinpath("MRIGeometry", "src"),
         joinpath("benchmark", "common"), joinpath("benchmark", "run"))
         for (root, _, files) in walkdir(joinpath(source_root, directory))
             append!(source_files, [joinpath(root, file) for file in files if endswith(file, ".jl")])

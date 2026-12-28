@@ -580,10 +580,16 @@ uuid = "076d061b-32b6-4027-95e0-9a2c6f6d7e74"
 version = "0.2.0"
 
 [[deps.HighOrderMRI]]
-deps = ["AbstractNFFTs", "Adapt", "CUDA", "DSP", "FFTW", "Functors", "ImageQualityIndexes", "ImageTransformations", "Interpolations", "LinearAlgebra", "LinearOperatorCollection", "LinearOperators", "MRIGeometry", "MRIReco", "NFFT", "NFFTTools", "Pkg", "ProgressMeter", "PyCall", "PyPlot", "Random", "Reexport", "RegularizedLeastSquares", "Statistics"]
+deps = ["AbstractNFFTs", "Adapt", "CUDA", "DSP", "FFTW", "Functors", "ImageQualityIndexes", "ImageTransformations", "Interpolations", "Libdl", "LinearAlgebra", "LinearOperatorCollection", "LinearOperators", "MRIGeometry", "MRIReco", "NFFT", "NFFTTools", "Pkg", "ProgressMeter", "PyCall", "PyPlot", "Random", "Reexport", "RegularizedLeastSquares", "Statistics"]
 path = ".."
 uuid = "065cb43a-79ab-4c63-92af-604ac7366864"
-version = "0.1.0"
+version = "0.1.2"
+
+    [deps.HighOrderMRI.extensions]
+    HighOrderMRINonuniformFFTsExt = "NonuniformFFTs"
+
+    [deps.HighOrderMRI.weakdeps]
+    NonuniformFFTs = "cd96f58b-6017-4a02-bb9e-f4d81626177f"
 
 [[deps.HostCPUFeatures]]
 deps = ["BitTwiddlingConvenienceFunctions", "IfElse", "Libdl", "Preferences", "Static"]

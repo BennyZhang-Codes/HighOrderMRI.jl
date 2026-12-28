@@ -1,5 +1,5 @@
 """
-Plot the completed 3D LowRank rank and shared-basis-tolerance sweeps.
+Plot the local rank and basis tolerance sweeps for 3D Incremental Shared reconstruction.
 
 Usage:
 
@@ -13,6 +13,7 @@ If no directory is supplied, the newest `3d_lowrank_sweep_*` directory under
 using CSV
 using PyPlot
 
+include(joinpath(@__DIR__, "..", "common", "benchmark_utils.jl"))
 
 # -----------------------------------------------------------------------------
 # Configuration
@@ -63,10 +64,7 @@ valid_number(value) =
     !ismissing(value) && value isa Number && isfinite(Float64(value))
 
 function newest_run_directory(root::AbstractString)
-    isdir(root) || throw(ArgumentError("Results directory does not exist: $root"))
-    candidates = filter(path -> isdir(path) && startswith(basename(path), "3d_lowrank_sweep_"), readdir(root; join=true))
-    isempty(candidates) && throw(ArgumentError("No 3d_lowrank_sweep_* directory was found under $root"))
-    return candidates[argmax(mtime.(candidates))]
+    return newest_benchmark_directory(root, "3d_lowrank_sweep_", ("rank_sweep.csv", "basis_tol_sweep.csv"))
 end
 
 function resolve_run_directory()
@@ -169,7 +167,7 @@ function save_sweep_figure(
     axis.set_yscale("log")
     axis.set_yticks((0.005, 0.01, 0.02, 0.05, 0.1))
     axis.set_yticklabels(("0.005", "0.01", "0.02", "0.05", "0.1"))
-    axis.set_ylabel("Error vs. Kernel", fontsize=fontsize_label, color=color_label, labelpad=pad_label)
+    axis.set_ylabel("Error vs. Explicit", fontsize=fontsize_label, color=color_label, labelpad=pad_label)
     axis.yaxis.label.set_fontsize(fontsize_label)
     axis.legend(loc="center left", bbox_to_anchor=(-0.05, 1.08), fontsize=fontsize_legend, labelcolor=color_label, ncols=2,
         frameon=false, handlelength=1, handletextpad=0.3, columnspacing=0.7, labelspacing=0.2)

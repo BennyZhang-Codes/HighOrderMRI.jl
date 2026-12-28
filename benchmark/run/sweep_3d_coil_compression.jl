@@ -1,15 +1,13 @@
 """
 Benchmark 3D reconstruction quality and speed versus global coil-compression
-rank. The saved `HighOrderOp_Kernel` image remains the fixed reference and is
-never reconstructed by this script.
+rank. The reference is a saved Explicit reconstruction.
 
 The default comparison sweeps 4:4:32 channels with ten reconstructions per
 channel count. One shared, full-data SVD coil basis is truncated into nested
-virtual-coil bases and applied identically to k-space data and CSMs. Only
-`HighOrderLowRankOp` is tested; the saved Kernel image is used only as the
-fixed quality reference.
+virtual-coil bases and applied identically to k-space data and CSMs. All reconstructions
+use Incremental Shared with the same phase basis.
 
-Run from the HighOrderMRI-benchmark repository root:
+Run from the repository root:
 
     julia --project=benchmark --threads=3 benchmark/run/sweep_3d_coil_compression.jl
 
@@ -377,8 +375,7 @@ function benchmark_coil_configuration(
         rsvd_oversample=RSVD_OVERSAMPLE,
         rsvd_finalize="gram",
         rsvd_backend="kernel",
-        rsvd_distribution=length(GPU_IDS) > 1 ? "voxel" : "single",
-        normal_distribution=length(GPU_IDS) > 1 ? "channel" : "single",
+        benchmark_lowrank_settings(GPU_IDS)...,
         operator_setup_s=common_operator_setup_s,
         coil_reconfiguration_s=coil_reconfiguration_s,
         cg_recon_s=cg_recon_s,
@@ -523,7 +520,7 @@ end
 
 function run_3d_coil_compression_sweep!()
     isfile(DATA_FILE) || error("3D benchmark data file was not found: $DATA_FILE")
-    isfile(REFERENCE_FILE) || error("Kernel reference file was not found: $REFERENCE_FILE")
+    isfile(REFERENCE_FILE) || error("Explicit reference file was not found: $REFERENCE_FILE")
     mkpath(RUN_DIR)
     AbstractNFFTs.set_active_backend!(NFFT.backend())
     validation_s = validate_3d_benchmark_run!(; extra=(
@@ -555,7 +552,7 @@ function run_3d_coil_compression_sweep!()
     )
     all(isfinite, x_reference) || throw(DomainError(
         nothing,
-        "Kernel reference contains non-finite values",
+        "Explicit reference contains non-finite values",
     ))
     reference_vmax = quantile(
         vec(abs.(x_reference)),

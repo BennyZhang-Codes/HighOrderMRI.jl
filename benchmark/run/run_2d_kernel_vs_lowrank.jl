@@ -1,13 +1,13 @@
 """
-Compare `HighOrderOp_Kernel` and `HighOrderLowRankOp` on the same 2D dataset.
+Compare Explicit and Incremental Shared on the same 2D dataset.
 
 The benchmark measures a realistic one-shot reconstruction:
 
     operator setup + solver creation + fixed-iteration CG reconstruction
 
 It deliberately excludes MAT-file I/O and data preprocessing from the timed
-region. Each repeat constructs a fresh operator and releases the cached
-LowRank normal backend, so timings do not depend on a prior CG backend.
+region. Each repeat constructs a fresh operator and calls `close(op)`
+after the last residual check, outside the timed region.
 
 Run from the repository root, for example:
 
@@ -38,14 +38,6 @@ using Statistics
 include(joinpath(@__DIR__, "..", "common", "benchmark_utils.jl"))
 
 
-function recon_benchmark(op, data, weight, params)
-    if op isa HighOrderExplicitOp && op.Mv isa Vector
-        return recon_HOOp(op, Array(data), Array(weight), params)
-    end
-    return recon_HOOp(op, data, weight, params)
-end
-
-
 # -----------------------------------------------------------------------------
 # Configuration
 # -----------------------------------------------------------------------------
@@ -54,8 +46,7 @@ const T = Float32
 const DATA_FILE = get(
     ENV,
     "HIGHORDER_BENCHMARK_DATA",
-    "/home/jyzhang/Desktop/Julia_pkg/HighOrderMRI-benchmark/demo/7T_2D_Spiral_1p0_200_r4.mat",
-    # "/home/jyzhang/Desktop/Julia_pkg/HighOrderMRI-benchmark/demo/7T_2D_EPI_1p0_200_r4.mat",
+    normpath(joinpath(@__DIR__, "..", "..", "demo", "7T_2D_Spiral_1p0_200_r4.mat")),
 )
 const OUTPUT_DIR = normpath(joinpath(@__DIR__, "..", "results"))
 
@@ -159,7 +150,7 @@ function summarize(method::String, runs, shared_rank, complex_error, mag_error, 
         total_mean_s=mean(total),
         total_std_s=std(total),
         shared_rank=shared_rank,
-        configured_rank=LOWRANK_RANK,
+        configured_rank=method == benchmark_method_name(:lowrank) ? LOWRANK_RANK : missing,
         cg_iterations=CG_ITERATIONS,
         gpu_ids=join(GPU_IDS, ','),
         nfft_center_correction=NFFT_CENTER_CORRECTION,
@@ -176,7 +167,7 @@ end
 
 
 # -----------------------------------------------------------------------------
-# Dataset preparation: identical to Recon_HighOrderLowRankOp.jl
+# Measured 2D data and common encoding inputs
 # -----------------------------------------------------------------------------
 
 isfile(DATA_FILE) || error(
@@ -253,6 +244,7 @@ function build_kernel_operator()
         copy(kspha_model),
         T.(datatime);
         implementation=:kernel,
+        backend=:legacy,
         fieldmap=fieldmap_model,
         csm=csm_model,
         mask=mask_model,
@@ -266,9 +258,6 @@ end
 
 
 function build_lowrank_operator()
-    distribution = length(GPU_IDS) > 1 ? :voxel : :single
-    normal_distribution = length(GPU_IDS) > 1 ? :channel : :single
-
     return HighOrderLowRankOp(
         grid,
         copy(kspha_model),
@@ -285,10 +274,9 @@ function build_lowrank_operator()
         rsvd_oversample=RSVD_OVERSAMPLE,
         rsvd_finalize=:gram,
         rsvd_backend=:kernel,
-        rsvd_distribution=distribution,
+        benchmark_lowrank_options(GPU_IDS)...,
         shared_rank_max=SHARED_RANK_MAX,
         shared_basis_tol=SHARED_BASIS_TOL,
-        normal_distribution=normal_distribution,
         nfft_center_correction=NFFT_CENTER_CORRECTION,
         verbose=false,
     )
@@ -300,21 +288,22 @@ end
 # -----------------------------------------------------------------------------
 
 function warmup!()
-    @info "Warmup: compiling Kernel reference path"
+    @info "Warmup: compiling Explicit reference path"
     kernel_op = build_kernel_operator()
     try
         recon_benchmark(kernel_op, data, weight, rec_params)
     finally
+        close(kernel_op)
         kernel_op = nothing
         GC.gc(true)
     end
 
-    @info "Warmup: compiling LowRank path"
+    @info "Warmup: compiling Incremental Shared path"
     lowrank_op = build_lowrank_operator()
     try
         recon_benchmark(lowrank_op, data, weight, rec_params)
     finally
-        release_benchmark_backend!(lowrank_op)
+        close(lowrank_op)
         lowrank_op = nothing
         GC.gc(true)
     end
@@ -328,17 +317,15 @@ function benchmark_kernel(repeat_id::Int)
     op, setup_s = elapsed_seconds(build_kernel_operator, GPU_IDS)
 
     try
-        # HighOrderOp_Kernel initializes all listed devices and leaves the
-        # calling task on the last one. 
         CUDA.device!(first(GPU_IDS))
         x, recon_s = elapsed_seconds(
             () -> recon_benchmark(op, data, weight, rec_params),
             GPU_IDS,
         )
-        x = require_reconstruction(x, "HighOrderOp_Kernel reconstruction")
+        x = require_reconstruction(x, "Explicit reconstruction")
         residual = weighted_residual(op, x, data, weight)
         run = (
-            method="HighOrderOp_Kernel",
+            method=benchmark_method_name(:kernel),
             repeat=repeat_id,
             setup_s=setup_s,
             recon_s=recon_s,
@@ -350,6 +337,7 @@ function benchmark_kernel(repeat_id::Int)
         )
         return run, Array(x)
     finally
+        close(op)
         op = nothing
         GC.gc(true)
     end
@@ -366,10 +354,10 @@ function benchmark_lowrank(repeat_id::Int)
             () -> recon_benchmark(op, data, weight, rec_params),
             GPU_IDS,
         )
-        x = require_reconstruction(x, "HighOrderLowRankOp reconstruction")
+        x = require_reconstruction(x, "Incremental Shared reconstruction")
         residual = weighted_residual(op, x, data, weight)
         run = (
-            method="HighOrderLowRankOp",
+            method=benchmark_method_name(:lowrank),
             repeat=repeat_id,
             setup_s=setup_s,
             recon_s=recon_s,
@@ -381,14 +369,14 @@ function benchmark_lowrank(repeat_id::Int)
         )
         return run, Array(x)
     finally
-        release_benchmark_backend!(op)
+        close(op)
         op = nothing
         GC.gc(true)
     end
 end
 
 
-"""Run all timed reconstructions and the subsequent Kernel-reference metrics."""
+"""Run all timed reconstructions and the subsequent Explicit reference metrics."""
 function run_benchmark!()
     WARMUP && warmup!()
 
@@ -398,35 +386,40 @@ function run_benchmark!()
     x_lowrank = nothing
 
     for repeat_id = 1:N_REPEATS
-        @info "Benchmarking HighOrderOp_Kernel" repeat_id
+        @info "Benchmarking Explicit" repeat_id
         kernel_run, x_kernel = benchmark_kernel(repeat_id)
         push!(kernel_runs, kernel_run)
         x_reference = x_kernel
 
-        @info "Benchmarking HighOrderLowRankOp" repeat_id
+        @info "Benchmarking Incremental Shared" repeat_id
         lowrank_run, x_lr = benchmark_lowrank(repeat_id)
         push!(lowrank_runs, lowrank_run)
         x_lowrank = x_lr
     end
 
-    # This additional Kernel operator is excluded from the timed results.
-    quality_kernel = build_kernel_operator()
-    kernel_reference_residual = weighted_residual(quality_kernel, x_reference, data, weight)
-    kernel_model_residual_lr = weighted_residual(quality_kernel, x_lowrank, data, weight)
+    # This additional Explicit operator is excluded from the timed results.
     scale_lr_to_kernel = complex_alignment_scale(x_lowrank, x_reference)
-    kernel_model_residual_lr_aligned = weighted_residual(quality_kernel, scale_lr_to_kernel .* x_lowrank, data, weight)
-    quality_kernel = nothing
-    GC.gc(true)
+    quality_kernel = build_kernel_operator()
+    local kernel_reference_residual, kernel_model_residual_lr, kernel_model_residual_lr_aligned
+    try
+        kernel_reference_residual = weighted_residual(quality_kernel, x_reference, data, weight)
+        kernel_model_residual_lr = weighted_residual(quality_kernel, x_lowrank, data, weight)
+        kernel_model_residual_lr_aligned = weighted_residual(quality_kernel, scale_lr_to_kernel .* x_lowrank, data, weight)
+    finally
+        close(quality_kernel)
+        quality_kernel = nothing
+        GC.gc(true)
+    end
 
     complex_error = raw_complex_nrmse(x_lowrank, x_reference)
     mag_error = magnitude_nrmse(x_lowrank, x_reference)
     mag_ssim = magnitude_ssim(x_lowrank, x_reference)
     lowrank_self_residual = lowrank_runs[end].self_residual
     summary_rows = [
-        summarize("HighOrderOp_Kernel", kernel_runs, missing, 0.0, 0.0, 1.0,
- kernel_reference_residual, kernel_reference_residual,
+        summarize(benchmark_method_name(:kernel), kernel_runs, missing, 0.0, 0.0, 1.0,
+                  kernel_reference_residual, kernel_reference_residual,
                   kernel_runs[end].self_residual),
-        summarize("HighOrderLowRankOp", lowrank_runs,
+        summarize(benchmark_method_name(:lowrank), lowrank_runs,
                   lowrank_runs[end].shared_rank, complex_error, mag_error, mag_ssim,
                   kernel_model_residual_lr, kernel_model_residual_lr_aligned,
                   lowrank_self_residual),
@@ -475,7 +468,7 @@ function run_benchmark!()
         )
 
         append!(
-            image_paths, 
+            image_paths,
             (
                 kernel_image_path,
                 lowrank_image_path,
@@ -486,14 +479,14 @@ function run_benchmark!()
     end
 
     @info "Benchmark complete" runs_path summary_path image_paths
-    println("\n2D Kernel vs LowRank summary")
+    println("\n2D Explicit vs Incremental Shared summary")
     for row in summary_rows
         @printf("%s: setup median = %.3f s, recon median = %.3f s, total median = %.3f s\n",
                 row.method, row.setup_median_s, row.recon_median_s, row.total_median_s)
     end
-    @printf("LowRank raw complex NRMSE vs Kernel: %.3e\n", complex_error)
-    @printf("LowRank magnitude NRMSE / SSIM vs Kernel: %.3e / %.5f\n", mag_error, mag_ssim)
-    @printf("LowRank Kernel-model residual (raw / aligned): %.3e / %.3e\n",
+    @printf("Incremental Shared raw complex NRMSE vs Explicit: %.3e\n", complex_error)
+    @printf("Incremental Shared magnitude NRMSE / SSIM vs Explicit: %.3e / %.5f\n", mag_error, mag_ssim)
+    @printf("Incremental Shared residual under Explicit (raw / aligned): %.3e / %.3e\n",
             kernel_model_residual_lr, kernel_model_residual_lr_aligned)
     return (runs_path=runs_path, summary_path=summary_path, image_paths=image_paths, summary=summary_rows)
 end

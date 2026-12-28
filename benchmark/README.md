@@ -1,9 +1,21 @@
 # Reconstruction benchmarks
 
-Compare explicit `HighOrderExplicitOp(...; implementation=:kernel)` encoding
-with `HighOrderLowRankOp` on
-fixed inputs, weights, GPUs, regularization, and CG iterations. Rank sweeps
-use shared low-rank/local rSVD, rather than joint adaptive H-rank selection.
+The 2D comparisons use two encoding operators with the same data, weights,
+coils, regularization and CG settings. The 3D sweeps compare Incremental
+Shared against a saved Explicit reconstruction.
+
+| Result label | Constructor | Execution |
+|---|---|---|
+| Explicit | `HighOrderExplicitOp(...; implementation=:kernel, backend=:legacy)` | CUDA kernels with host solver vectors |
+| Incremental Shared | `HighOrderLowRankOp(...; method=:incremental_shared)` | Local rSVD followed by shared spatial compression, with CUDA solver vectors |
+
+On one GPU both rSVD and the normal operator use `:single`. With multiple
+GPUs, rSVD partitions voxels and the normal operator partitions coils.
+These sweeps pin NFFT.jl and the original distribution to preserve the
+comparison across versions. The automatic coil–rank schedule requires the
+standard multi-GPU Pruned VkFFT path. See the [multi-GPU guide](../docs/src/guide/multi-gpu.md)
+for that configuration and the [W-CUR demo](../demo/WeightedCUR2D.jl) for
+the separate Direct Shared method.
 
 ```text
 benchmark/
@@ -32,14 +44,16 @@ resolved tool environment; root dependency files are unchanged.
 
 ## Experiments
 
-Datasets and saved references are external inputs. Select them using
-`HIGHORDER_BENCHMARK_DATA`, `HIGHORDER_2D_CC_DATA`, or
-`HIGHORDER_3D_DATA`/`HIGHORDER_3D_REFERENCE`; local default paths need not exist
-on another machine.
+The 1 mm 2D scripts default to the bundled Spiral acquisition in `demo/`.
+Override it with `HIGHORDER_BENCHMARK_DATA` or `HIGHORDER_2D_CC_DATA`.
+The 0.5 mm and 3D inputs are external. For 3D, set `HIGHORDER_3D_DATA` and
+`HIGHORDER_3D_REFERENCE`, or place the original files in a directory named
+`HighOrderMRI_Benchmark_Data` alongside the checkout. GPU IDs refer to the
+visible CUDA devices in the Julia process.
 
 | Experiment | Run script | Analysis script |
 |---|---|---|
-| Fixed 2D Explicit/LowRank | `run/run_2d_kernel_vs_lowrank.jl` | Images and CSVs saved by the run |
+| Fixed 2D Explicit / Incremental Shared | `run/run_2d_kernel_vs_lowrank.jl` | Images and CSVs saved by the run |
 | 2D local rank/seed | `run/sweep_2d_lowrank_parameters.jl` | `analysis/plot_2d_lowrank_sweep.jl` |
 | 0.5-mm fixed comparison | `run/run_2d_highres_kernel_vs_lowrank.jl` | Images and CSVs saved by the run |
 | 0.5-mm local rank/seed | `run/sweep_2d_highres_lowrank_parameters.jl` | `analysis/plot_2d_highres_lowrank_sweep.jl` |
@@ -70,9 +84,13 @@ MAT file and preserves the raw input. Both high-resolution run scripts reuse
 the ordinary 2D constructors, sweep, metrics, and plotting logic.
 
 The 2D loader keeps its established image-array transform separate from Grid.
-The 3D loader owns its DCS-to-RPS trajectory conversion. These dataset-specific
+The 3D loader performs its DCS-to-RPS trajectory conversion. These dataset-specific
 conventions are not interchangeable. The 3D scripts use a saved explicit image;
 they do not recompute an explicit reference with current code.
+
+The 3D tolerance sweep uses `L_rank=6`. It shares the `shared_basis_tol=1e-2`
+run with the rank sweep. Local rSVD rank and final shared rank are recorded
+separately.
 
 ## Recovery and result selection
 
@@ -92,6 +110,12 @@ For the 3D rank sweep, `HIGHORDER_3D_RERUN_CONFIGS=L06_tol5e-2_seed1234`
 replaces that configuration within a matching run. `HIGHORDER_3D_RETRY_ERRORS`
 controls retrying failed configurations. Presentation-only difference scaling
 may change without changing the reconstruction contract.
+
+Plots accept current method labels and historical `HighOrderOp_Kernel`,
+`HighOrderKernelOp` and `HighOrderLowRankOp` records from these experiments.
+The `kernel_*` and `lowrank_*` CSV fields and saved reference filenames stay
+unchanged. The source fingerprint includes Julia extensions in `ext/`.
+Start a new directory after changing the source or environment.
 
 Analysis accepts an explicit result directory. Automatic selection requires
 the corresponding final CSVs; the middle-slice plot also checks all requested
@@ -127,9 +151,12 @@ and after measurement. Free-memory snapshots are not monitored peaks.
 Totals are sums of measured stages, rather than a timer around the whole
 script. Input loading, contract validation, and export are excluded as stated
 above. Reconstruction timing includes solver creation and lazy normal-backend setup.
-The fixed 2D comparison includes the explicit operator's GPU-to-host input
-conversion in reconstruction time; the 2D coil sweep starts with host data
-and reports LowRank input transfer separately.
+The fixed 2D comparison and GPU scaling sweep include the Explicit
+GPU-to-host input conversion in reconstruction time. The 2D coil sweep
+starts with host data and reports Incremental Shared input transfer separately.
+Each operator is closed after its last use, outside the measured stages.
+When reusing the 3D basis across coil counts, only the cached normal backend
+is released between configurations.
 The 3D coil phase basis is built once and reused across coil counts; its
 accounted total is a sum of measured stages, not repeated fresh-build wall
 time. Coil-fit/common-setup measurements may include their first JIT.

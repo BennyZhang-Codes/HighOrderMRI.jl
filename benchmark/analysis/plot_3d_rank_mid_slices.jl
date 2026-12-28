@@ -4,10 +4,10 @@ Plot middle slices from the completed 3D local-rank sweep.
 For each anatomical direction, the output contains two rows:
 
 1. magnitude reconstruction;
-2. 20× magnitude absolute difference from the Kernel reference.
+2. 20× magnitude absolute difference from the Explicit reference.
 
 The first eight columns follow `L_rank = 2, 4, 6, 8, 10, 15, 20, 25`. The
-rightmost cell of the first row contains the Kernel reference; the cell below
+rightmost cell of the first row contains the Explicit reference; the cell below
 it is blank. The shared-basis-tolerance sweep is not included.
 
 Usage:
@@ -165,7 +165,7 @@ function save_direction_figure(
 )
     blank_slice = zeros(Float32, size(reference_slice))
     images = vcat(reconstruction_slices, [reference_slice], difference_slices, [blank_slice])
-    column_labels = vcat(["L = $rank" for rank in RANKS], ["Reference"])
+    column_labels = vcat(["L = $rank" for rank in RANKS], ["Explicit"])
 
     fig = plt_image(images; nRow=2, nCol=length(column_labels), width=panel_width_cm, vmin=0, vmax=reference_vmax,
         cmap="gray", color_facecolor=color_facecolor, color_label=color_label)
@@ -173,7 +173,7 @@ function save_direction_figure(
 
     for (column, label) in enumerate(column_labels)
         x_position = (column - 0.5) / length(column_labels)
-        axis.text(x_position, 1.01, label; transform=axis.transAxes, ha="center", va="bottom", 
+        axis.text(x_position, 1.01, label; transform=axis.transAxes, ha="center", va="bottom",
             fontsize=fontsize_column, color=color_label, clip_on=false)
     end
 

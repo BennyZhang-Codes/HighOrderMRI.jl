@@ -1,7 +1,7 @@
 """
-Local-rank sweep for the 2D single-shot `HighOrderLowRankOp` benchmark.
+Local-rank sweep for the 2D single-shot Incremental Shared benchmark.
 
-The explicit `HighOrderOp_Kernel` reconstruction is computed once and used as
+An Explicit reconstruction is computed once and used as
 an exact-model reference. Since this acquisition has one dynamic, the sweep
 isolates local low-rank approximation: `L_rank × rSVD seed`.
 
@@ -26,7 +26,7 @@ saving. It includes LowRank operator construction in `setup_s` and the complete
 fixed-iteration reconstruction in `recon_s`.
 """
 
-# Reuse the 2D run configuration, dataset preprocessing, exact Kernel
+# Reuse the 2D run configuration, dataset preprocessing, Explicit
 # constructor, and image helper from the single-configuration benchmark. Its
 # `run_benchmark!()` entry point is guarded and is therefore not executed here.
 include(joinpath(@__DIR__, "run_2d_kernel_vs_lowrank.jl"))
@@ -92,9 +92,6 @@ function build_sweep_lowrank_operator(
     L_rank::Int,
     rsvd_seed::Int,
 )
-    distribution = length(GPU_IDS) > 1 ? :voxel : :single
-    normal_distribution = length(GPU_IDS) > 1 ? :channel : :single
-
     return HighOrderLowRankOp(
         grid,
         copy(kspha_model),
@@ -111,10 +108,9 @@ function build_sweep_lowrank_operator(
         rsvd_oversample=LOCAL_RSVD_OVERSAMPLE,
         rsvd_finalize=:gram,
         rsvd_backend=:kernel,
-        rsvd_distribution=distribution,
+        benchmark_lowrank_options(GPU_IDS)...,
         shared_rank_max=SWEEP_SHARED_RANK_MAX,
         shared_basis_tol=LOCAL_SHARED_BASIS_TOL,
-        normal_distribution=normal_distribution,
         nfft_center_correction=NFFT_CENTER_CORRECTION,
         verbose=false,
     )
@@ -133,19 +129,20 @@ end
 # -----------------------------------------------------------------------------
 
 """
-Compile the exact Kernel path and every distinct fused-rSVD sketch width.
+Compile the Explicit path and every distinct fused-rSVD sketch width.
 
 The fused CUDA rSVD kernels specialize on `L_total = L_rank + oversampling`.
 Without this warmup, the first configuration using a new `L_total` would include
 CUDA compilation in its measured setup time.
 """
 function warmup_sweep!()
-    @info "Warmup: exact Kernel reconstruction"
+    @info "Warmup: Explicit reconstruction"
     kernel_op = build_kernel_operator()
     try
         CUDA.device!(first(GPU_IDS))
         recon_benchmark(kernel_op, data, weight, rec_params)
     finally
+        close(kernel_op)
         kernel_op = nothing
         GC.gc(true)
     end
@@ -176,7 +173,7 @@ function warmup_sweep!()
                 first_config = false
             end
         finally
-            release_benchmark_backend!(op)
+            isnothing(op) || close(op)
             op = nothing
             GC.gc(true)
         end
@@ -241,7 +238,7 @@ function benchmark_lowrank_configuration(
             () -> recon_benchmark(op, data, weight, rec_params),
             GPU_IDS,
         )
-        x = require_reconstruction(x, "HighOrderLowRankOp parameter sweep")
+        x = require_reconstruction(x, "Incremental Shared parameter sweep")
         total_s = setup_s + recon_s
 
         self_residual = weighted_residual(op, x, data, weight)
@@ -268,7 +265,7 @@ function benchmark_lowrank_configuration(
         )
         SWEEP_CONTINUE_ON_ERROR || rethrow()
     finally
-        release_benchmark_backend!(op)
+        isnothing(op) || close(op)
         op = nothing
         GC.gc(true)
     end
@@ -278,6 +275,7 @@ function benchmark_lowrank_configuration(
         status=status,
         error=error_message,
         L_rank=L_rank,
+        benchmark_lowrank_settings(GPU_IDS)...,
         shared_basis_tol=LOCAL_SHARED_BASIS_TOL,
         rsvd_seed=rsvd_seed,
         oversampling=LOCAL_RSVD_OVERSAMPLE,
@@ -428,7 +426,7 @@ function run_parameter_sweep!()
     summary_path = joinpath(run_dir, "summary_by_rank.csv")
     kernel_path = joinpath(run_dir, "kernel_reference.csv")
 
-    @info "Computing one exact Kernel reference reconstruction"
+    @info "Computing one Explicit reference reconstruction"
     kernel_run, x_reference = benchmark_kernel(1)
     write_csv(kernel_path, [kernel_run])
 
@@ -447,7 +445,7 @@ function run_parameter_sweep!()
 
     total_configs = length(configurations)
     @info(
-        "Starting 2D local LowRank rank sweep",
+        "Starting 2D Incremental Shared rank sweep",
         total_configs,
         ranks=SWEEP_RANKS,
         seeds=SWEEP_SEEDS,
@@ -478,10 +476,10 @@ function run_parameter_sweep!()
         end
     end
 
-    # Evaluate every successful LowRank reconstruction under one persistent exact
-    # Kernel operator. This is intentionally outside all timed regions and avoids
-    # retaining a Kernel operator while constructing memory-intensive LowRank ops.
-    @info "Evaluating completed reconstructions with the exact Kernel model"
+    # Evaluate every successful LowRank reconstruction under one persistent
+    # Explicit operator. This is intentionally outside all timed regions and avoids
+    # retaining an Explicit operator while constructing memory-intensive LowRank ops.
+    @info "Evaluating completed reconstructions with the Explicit model"
     quality_kernel = build_kernel_operator()
     kernel_reference_residual = missing
     try
@@ -524,6 +522,7 @@ function run_parameter_sweep!()
             ))
         end
     finally
+        close(quality_kernel)
         quality_kernel = nothing
         GC.gc(true)
     end
@@ -595,9 +594,9 @@ function run_parameter_sweep!()
         end
     end
 
-    println("\n2D local LowRank rank sweep complete")
+    println("\n2D Incremental Shared rank sweep complete")
     println("Run directory: $run_dir")
-    println("Kernel reference residual: $kernel_reference_residual")
+    println("Explicit reference residual: $kernel_reference_residual")
     println("Successful configurations: $(length(successful_indices)) / $total_configs")
 
     if best_index !== nothing

@@ -1,5 +1,5 @@
 """
-Benchmark 2D Explicit CUDA and LowRank reconstruction
+Benchmark 2D Explicit CUDA and Incremental Shared reconstruction
 quality and runtime versus global coil-compression rank.
 
 The physical 32-channel reconstruction is computed first and remains the
@@ -10,7 +10,7 @@ operator/channel combination is reconstructed independently ten times.
 
 Run from the repository root:
 
-    /home/jyzhang/julia/julia-1.12.7/bin/julia --project=benchmark --threads=4 \
+    julia --project=benchmark --threads=4 \
         benchmark/run/sweep_2d_coil_compression.jl
 
 Useful overrides:
@@ -385,12 +385,6 @@ end
 # Operator reconstruction and quality metrics
 # -----------------------------------------------------------------------------
 
-function operator_name_2d(method::Symbol)
-    method === :kernel && return "HighOrderKernelOp"
-    method === :lowrank && return "HighOrderLowRankOp"
-    throw(ArgumentError("Unknown 2D coil-compression method: $method"))
-end
-
 function operator_tag_2d(method::Symbol)
     method === :kernel && return "kernel"
     method === :lowrank && return "lowrank"
@@ -405,6 +399,7 @@ function build_kernel_operator_2d(dataset, csm)
         CC2D_T.(dataset.kspha),
         CC2D_T.(dataset.datatime);
         implementation=:kernel,
+        backend=:legacy,
         fieldmap=CC2D_T.(dataset.fieldmap),
         csm=Complex{CC2D_T}.(csm),
         mask=dataset.mask,
@@ -433,10 +428,9 @@ function build_lowrank_operator_2d(dataset, csm)
         rsvd_oversample=CC2D_RSVD_OVERSAMPLE,
         rsvd_finalize=:gram,
         rsvd_backend=:kernel,
-        rsvd_distribution=:voxel,
+        benchmark_lowrank_options(CC2D_GPU_IDS)...,
         shared_rank_max=CC2D_SHARED_RANK_MAX,
         shared_basis_tol=CC2D_SHARED_BASIS_TOL,
-        normal_distribution=:channel,
         verbose=false,
     )
 end
@@ -529,7 +523,7 @@ function reconstruct_operator_once(
             x_host = reshape(
                 Complex{CC2D_T}.(require_reconstruction(
                     x,
-                    "$(operator_name_2d(method)) coil-compression reconstruction",
+                    "$(benchmark_method_name(method)) coil-compression reconstruction",
                 )),
                 dataset.matrix_size,
             )
@@ -538,7 +532,7 @@ function reconstruct_operator_once(
                 "Reconstruction contains non-finite values",
             ))
         finally
-            method === :lowrank && !isnothing(op) && close(op)
+            close(op)
             inputs = nothing
             op = nothing
             GC.gc(true)
@@ -552,7 +546,7 @@ function reconstruct_operator_once(
         )
         @error(
             "2D coil-compression reconstruction failed",
-            operator=operator_name_2d(method),
+            operator=benchmark_method_name(method),
             repeat_id,
             error_message,
         )
@@ -717,7 +711,7 @@ function summarize_runs_2d(rows, input_coils::Int)
     successful = [row for row in rows if row.status == "ok"]
     summaries = NamedTuple[]
     for method in CC2D_METHODS
-        operator = operator_name_2d(method)
+        operator = benchmark_method_name(method)
         method_rows = [row for row in successful if row.operator == operator]
         for n_virtual_coils in sort(unique(Int[
             row.virtual_coils for row in method_rows
@@ -781,7 +775,7 @@ function summarize_runs_2d(rows, input_coils::Int)
 
     with_speedups = NamedTuple[]
     for method in CC2D_METHODS
-        operator = operator_name_2d(method)
+        operator = benchmark_method_name(method)
         method_summaries = [row for row in summaries if row.operator == operator]
         baseline_index = findfirst(
             row -> row.virtual_coils == input_coils,
@@ -824,7 +818,7 @@ function warmup_coil_compression_2d!(dataset, full_transform, weight)
     for method in CC2D_METHODS
         @info(
             "Warming up 2D coil-compression path",
-            operator=operator_name_2d(method),
+            operator=benchmark_method_name(method),
             virtual_coils=CC2D_WARMUP_COILS,
             cg_iterations=1,
         )
@@ -844,11 +838,11 @@ function warmup_coil_compression_2d!(dataset, full_transform, weight)
             )
             require_reconstruction(
                 x,
-                "$(operator_name_2d(method)) coil-compression warmup",
+                "$(benchmark_method_name(method)) coil-compression warmup",
             )
             synchronize_gpus!(gpu_ids)
         finally
-            method === :lowrank && !isnothing(op) && close(op)
+            close(op)
             inputs = nothing
             op = nothing
             GC.gc(true)
@@ -869,8 +863,8 @@ function write_configuration_2d(
     row = (
         data_file=CC2D_DATA_FILE,
         run_directory=CC2D_RUN_DIR,
-        operators=join(operator_name_2d.(CC2D_METHODS), ','),
-        reference="physical_32_channel_HighOrderKernelOp_reconstruction",
+        operators=join(benchmark_method_name.(CC2D_METHODS), ','),
+        reference="physical_$(dataset.input_coils)_channel_Explicit_reconstruction",
         matrix_size=join(dataset.matrix_size, 'x'),
         n_sample=dataset.n_sample,
         input_coils=dataset.input_coils,
@@ -897,10 +891,9 @@ function write_configuration_2d(
         rsvd_oversample=CC2D_RSVD_OVERSAMPLE,
         rsvd_finalize="gram",
         rsvd_backend="kernel",
-        rsvd_distribution="voxel",
+        benchmark_lowrank_settings(CC2D_GPU_IDS)...,
         shared_rank_max=CC2D_SHARED_RANK_MAX,
         shared_basis_tol=CC2D_SHARED_BASIS_TOL,
-        normal_distribution="channel",
         warmup=CC2D_WARMUP,
         warmup_coils=CC2D_WARMUP_COILS,
         timing_definition=
@@ -916,6 +909,7 @@ function run_2d_coil_compression_sweep!()
     AbstractNFFTs.set_active_backend!(NFFT.backend())
     contract = benchmark_run_contract((data=CC2D_DATA_FILE,), (
         experiment="2d_coil_compression", precision=string(CC2D_T),
+        benchmark_lowrank_settings(CC2D_GPU_IDS)...,
         gpus=CC2D_GPU_IDS, methods=collect(string.(CC2D_METHODS)), coils=CC2D_COIL_COUNTS,
         repeats=CC2D_REPEATS, cg_iterations=CC2D_CG_ITERATIONS,
         regularization=CC2D_REGULARIZATION, recon_terms=CC2D_RECON_TERMS,
@@ -938,7 +932,7 @@ function run_2d_coil_compression_sweep!()
         data_file=CC2D_DATA_FILE,
         run_directory=CC2D_RUN_DIR,
         gpu_ids=CC2D_GPU_IDS,
-        operators=operator_name_2d.(CC2D_METHODS),
+        operators=benchmark_method_name.(CC2D_METHODS),
         coil_counts=CC2D_COIL_COUNTS,
     )
     dataset = load_2d_coil_dataset(CC2D_DATA_FILE)
@@ -995,7 +989,7 @@ function run_2d_coil_compression_sweep!()
     coil_counts = CC2D_COIL_COUNTS
 
     for method in CC2D_METHODS
-        operator = operator_name_2d(method)
+        operator = benchmark_method_name(method)
         execution_coil_counts = method === :kernel ?
             [dataset.input_coils; filter(!=(dataset.input_coils), coil_counts)] :
             coil_counts
@@ -1047,7 +1041,7 @@ function run_2d_coil_compression_sweep!()
                         save_reference_2d(reference)
                     end
                     isnothing(reference) && error(
-                        "The 32-channel Kernel reference must succeed before " *
+                        "The uncompressed Explicit reference must succeed before " *
                         "other reconstruction metrics can be computed",
                     )
                     metrics = reconstruction_metrics_2d(
@@ -1152,7 +1146,7 @@ function run_2d_coil_compression_sweep!()
     end
     CUDA.device!(first(CC2D_GPU_IDS))
 
-    println("\n2D Kernel/LowRank coil-compression sweep complete")
+    println("\n2D Explicit/Incremental Shared coil-compression sweep complete")
     println("Run directory: $CC2D_RUN_DIR")
     println("Runs: $(joinpath(CC2D_RUN_DIR, "runs.csv"))")
     println("Summary: $(joinpath(CC2D_RUN_DIR, "summary.csv"))")

@@ -3,7 +3,7 @@ Plot the summary produced by `sweep_2d_coil_compression.jl`.
 
 Usage:
 
-    /home/jyzhang/julia/julia-1.12.7/bin/julia --project=benchmark \
+    julia --project=benchmark \
         benchmark/analysis/plot_2d_coil_compression.jl \
         benchmark/results/2d_coil_compression_<dataset>_<timestamp>
 
@@ -121,9 +121,10 @@ function finite_summary_rows(path::AbstractString)
         "Summary CSV is missing columns: $(join(missing_columns, ", "))",
     ))
     numeric_columns = filter(name -> !(name in (:status, :operator)), required)
-    rows = [row for row in rows if isequal(row.status, "ok") &&
-        all(name -> getproperty(row, name) isa Real && isfinite(getproperty(row, name)), numeric_columns)]
-    operator_order = Dict("HighOrderKernelOp" => 1, "HighOrderLowRankOp" => 2)
+    rows = [merge(row, (operator=benchmark_method_name(row.operator),)) for row in rows
+        if isequal(row.status, "ok") && row.operator isa AbstractString &&
+            all(name -> getproperty(row, name) isa Real && isfinite(getproperty(row, name)), numeric_columns)]
+    operator_order = Dict(name => i for (i, name) in enumerate(PLOT_OPERATORS_2D))
     sort!(rows; by=row -> (get(operator_order, row.operator, typemax(Int)), row.virtual_coils))
     isempty(rows) && throw(ArgumentError("Summary contains no successful rows"))
     return rows
@@ -134,19 +135,16 @@ end
 # Summary figure
 # -----------------------------------------------------------------------------
 
-const PLOT_OPERATORS_2D = (
-    "HighOrderKernelOp",
-    "HighOrderLowRankOp",
-)
+const PLOT_OPERATORS_2D = ("Explicit", "Incremental Shared")
 
 function operator_plot_style_2d(operator::AbstractString)
-    operator == "HighOrderKernelOp" && return (
-        label="Kernel",
+    operator == "Explicit" && return (
+        label=operator,
         color=color_1,
         marker="o",
     )
-    operator == "HighOrderLowRankOp" && return (
-        label="LowRank",
+    operator == "Incremental Shared" && return (
+        label=operator,
         color=color_2,
         marker="s",
     )
@@ -165,7 +163,7 @@ function plot_2d_coil_compression!(run_dir::AbstractString=resolve_2d_coil_run_d
         for operator in PLOT_OPERATORS_2D
     )
     all(operator -> !isempty(method_rows[operator]), PLOT_OPERATORS_2D) ||
-        throw(ArgumentError("Summary must contain Kernel and LowRank operators"))
+        throw(ArgumentError("Summary must contain Explicit and Incremental Shared results"))
 
     fig, axes = subplots(
         nrows=1,
@@ -224,7 +222,7 @@ function plot_2d_coil_compression!(run_dir::AbstractString=resolve_2d_coil_run_d
     end
 
     axes[1].set_ylabel(
-        "Magnitude NRMSE vs.\n32-channel Kernel",
+        "Magnitude NRMSE vs.\n32-channel Explicit",
         fontsize=fontsize_label,
         labelpad=pad_label,
     )
@@ -266,7 +264,7 @@ function plot_2d_coil_compression!(run_dir::AbstractString=resolve_2d_coil_run_d
     all_total_time = Float64[row.operator_total_median_s for row in rows]
     time_min = minimum(all_total_time)
     time_max = maximum(all_total_time)
-    time_span = max(time_max - time_min, eps(max(abs(time_max), 1.0)))
+    time_span = time_max > time_min ? time_max - time_min : max(0.1 * time_max, 1e-3)
     time_padding = 0.1 * time_span
     axes[3].set_ylim(max(0.0, time_min - time_padding), time_max + time_padding)
     axes[3].legend(
@@ -276,7 +274,7 @@ function plot_2d_coil_compression!(run_dir::AbstractString=resolve_2d_coil_run_d
         handlelength=1.2,
     )
 
-    energy_rows = method_rows["HighOrderKernelOp"]
+    energy_rows = method_rows["Explicit"]
     energy_axis = axes[3].twinx()
     retained = Float64[row.retained_energy for row in energy_rows]
     energy_axis.plot(
