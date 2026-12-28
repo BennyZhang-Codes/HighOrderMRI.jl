@@ -10,24 +10,6 @@ struct ExplicitGPUShard{T,O<:ExplicitGPUOp{T}}
     host_signal::Matrix{Complex{T}}
 end
 
-# Preserve the setup exception even if one of the cleanup steps also fails.
-function try_explicit_setup_cleanup(f, args...)
-    try
-        f(args...)
-    catch err
-        @warn "Failed to clean up an explicit multi-GPU operator during setup" exception=(err, catch_backtrace())
-    end
-    return nothing
-end
-
-function cleanup_explicit_shard!(op, input, output, signal)
-    try_explicit_setup_cleanup(close, op)
-    for buffer in (input, output, signal)
-        isnothing(buffer) || try_explicit_setup_cleanup(CUDA.unsafe_free!, buffer)
-    end
-    return nothing
-end
-
 function ExplicitGPUShard(gpu_id::Int, rows::UnitRange{Int}, op::ExplicitGPUOp{T}) where {T}
     input = output = signal = nothing
     try
@@ -39,17 +21,23 @@ function ExplicitGPUShard(gpu_id::Int, rows::UnitRange{Int}, op::ExplicitGPUOp{T
     catch
         # No shard has reached the coordinator yet. The worker still owns
         # the resident operator and any buffers allocated so far.
-        cleanup_explicit_shard!(op, input, output, signal)
+        with_gpu_cleanup(; setup_failed=true) do release
+            release(close, op)
+            for buffer in (input, output, signal)
+                isnothing(buffer) || release(CUDA.unsafe_free!, buffer)
+            end
+        end
         rethrow()
     end
 end
 
 function Base.close(shard::ExplicitGPUShard)
-    shard.op.state.released && return nothing
-    close(shard.op)
-    CUDA.unsafe_free!(shard.input)
-    CUDA.unsafe_free!(shard.output)
-    CUDA.unsafe_free!(shard.signal)
+    with_gpu_cleanup() do release
+        release(close, shard.op)
+        release(CUDA.unsafe_free!, shard.input)
+        release(CUDA.unsafe_free!, shard.output)
+        release(CUDA.unsafe_free!, shard.signal)
+    end
     return nothing
 end
 
@@ -226,23 +214,14 @@ function build_explicit_multi_gpu_op(make_shard, ids, ::Type{T}, nGrid, nSam, nC
         return ExplicitMultiGPUOp{T,typeof(forward),typeof(backward),typeof(state)}(
             nSam*nCha, nGrid, false, false, forward, nothing, backward, 0, 0, 0, Mv, Mtu, state)
     catch
-        isnothing(Mv) || try_explicit_setup_cleanup(CUDA.unsafe_free!, Mv)
-        isnothing(Mtu) || try_explicit_setup_cleanup(CUDA.unsafe_free!, Mtu)
-        # No jobs are submitted until all workers have started. After that,
-        # successful shards own their buffers even if the coordinator fails.
-        if length(workers) == length(ids)
-            try_explicit_setup_cleanup() do
-                run_on_workers!(completed, workers; phase=:explicit_setup_cleanup) do i
-                    if isassigned(shards, i)
-                        shard = shards[i]
-                        cleanup_explicit_shard!(shard.op, shard.input, shard.output, shard.signal)
-                    end
-                    return nothing
-                end
+        with_gpu_cleanup(; setup_failed=true) do release
+            isnothing(Mv) || release(CUDA.unsafe_free!, Mv)
+            isnothing(Mtu) || release(CUDA.unsafe_free!, Mtu)
+            release_gpu_workers!(release, workers, :explicit_setup_cleanup) do i
+                isassigned(shards, i) && close(shards[i])
             end
+            release(CUDA.device!, previous_device)
         end
-        try_explicit_setup_cleanup(shutdown_distributed_workers!, workers)
-        try_explicit_setup_cleanup(CUDA.device!, previous_device)
         rethrow()
     end
 end
@@ -283,18 +262,14 @@ function explicit_gpu_normal(op::ExplicitMultiGPUOp; weights=nothing)
     return LinearOperatorCollection.normalOperator(op, weights===nothing ? nothing : abs2.(weights))
 end
 
-function Base.close(op::ExplicitMultiGPUOp)
-    state = op.state
-    state.released && return nothing
-    try
-        run_on_workers!(state.completed, state.workers; phase=:explicit_close) do i
-            close(state.shards[i])
-            return nothing
-        end
-    finally
-        shutdown_distributed_workers!(state.workers)
-        state.released = true
-        CUDA.device!(state.primary_gpu)
-    end
+release_gpu_shard!(state::ExplicitMultiGPUState, i) = close(state.shards[i])
+
+function release_gpu_coordinator!(state::ExplicitMultiGPUState{T}) where {T}
+    state.host_input = Complex{T}[]
+    state.host_output = Complex{T}[]
+    state.host_signal = Matrix{Complex{T}}(undef, 0, 0)
+    CUDA.device!(state.primary_gpu)
     return nothing
 end
+
+Base.close(op::ExplicitMultiGPUOp) = close_gpu_backend!(op.state, :explicit_close)

@@ -272,6 +272,14 @@ function test_rank_batched()
                 workspaces = [s.execution for s in state.shards]
                 buffers = [a for ws in workspaces for a in ws.buffers if !isempty(a)]
                 tasks = [worker.task for worker in state.workers]
+                if storage === :packed24
+                    # Lose a worker before close. Its shard still owns a
+                    # native plan and buffers on the original device.
+                    close(state.workers[2].jobs)
+                    wait(tasks[2])
+                    @test_throws InvalidStateException normal*x
+                    @test all(w -> !isready(w.results), state.workers)
+                end
                 CUDA.device!(last(gpus))
                 close(op)
                 close(op)

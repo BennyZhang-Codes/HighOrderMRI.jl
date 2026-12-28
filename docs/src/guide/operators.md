@@ -149,8 +149,9 @@ See [Direct Shared](/guide/direct-shared) for both strategies and fixed-rank con
 ## Implementation paths
 
 The two public constructors live in `src/EncodingOperator/`. Both families use
-`prep_kspha.jl` to select field terms and `gpu_workers.jl` to manage distributed
-work. `HighOrderExplicitOp.jl` loads the Array and CUDA implementations in
+`prep_kspha.jl` to select field terms, `gpu_workers.jl` to run distributed
+work and `gpu_lifecycle.jl` to [release GPU resources](/reference/resources).
+`HighOrderExplicitOp.jl` loads the Array and CUDA implementations in
 `Explicit/`. `HighOrderLowRankOp.jl` loads the LowRank components in the same
 `HighOrderMRI` module.
 

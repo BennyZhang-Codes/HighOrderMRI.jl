@@ -25,6 +25,7 @@ mutable struct ExplicitGPUState{T<:AbstractFloat}
     phase_cache::CuMatrix{Complex{T}}
     phase::CuMatrix{T}
     Y::CuMatrix{Complex{T}}
+    normal_diagonals::Vector{WeakRef}
     released::Bool
 end
 
@@ -358,37 +359,41 @@ function ExplicitGPUOp(grid::Grid{T}, kspha::AbstractMatrix{T}, times::AbstractV
     nPad = backend === :direct ? 32*cld(nCha, 32) : nCha
     sensitivities = zeros(Complex{T}, nVox, nPad)
     sensitivities[:, 1:nCha] .= reshape(csm, :, nCha)[indices, :]
-    state = ExplicitGPUState{T}(
-        backend, phase_backend, gemm_backend, nSam, nVox, nCha, B, forward_threads, effective_adjoint_threads,
-        CuArray(Int32.(indices)), CuArray(sensitivities), CuArray(bf), CuArray(prepared),
-        CuArray(times), CuArray(vec(fieldmap)[indices]), CUDA.zeros(Complex{T}, nVox),
-        CUDA.zeros(Complex{T}, nVox), CUDA.zeros(Complex{T}, backend===:direct ? (nSam,nPad) : (0,0)),
-        CUDA.zeros(Complex{T}, backend===:direct ? (0,0) : (nVox,nCha)),
-        CUDA.zeros(Complex{T}, backend===:direct ? (0,0) : (nVox,nCha)),
-        CUDA.zeros(Complex{T}, backend===:direct ? (0,0) : (backend in (:cached,:cached_full) ? nSam : B,nVox)),
-        CUDA.zeros(Complex{T}, cache_rows>0 ? (cache_rows,nVox) : (0,0)),
-        CUDA.zeros(T, phase_backend===:gemm && backend!==:direct ? (B,nVox) : (0,0)),
-        CUDA.zeros(Complex{T}, backend===:direct ? (0,0) : (backend===:cached_full ? nSam : B,nCha)), false)
-    initialize_rows = backend in (:cached, :cached_full) ? nSam : cache_rows
-    if initialize_rows > 0
-        destination = backend in (:cached, :cached_full) ? state.P : state.phase_cache
-        # Write each block to its final cache location without a second complex block.
-        for first_sample in 1:B:initialize_rows
-            rows = first_sample:min(first_sample+B-1, initialize_rows)
-            if phase_backend === :gemm
-                explicit_gemm!(state, 'T', 'T', one(T), @view(state.kspha[:, rows]),
-                    state.bf, zero(T), @view(state.phase[1:length(rows), :]))
+    return with_worker_buffers() do own
+        upload(a) = own(CuArray(a))
+        allocate(type, dims) = own(CUDA.zeros(type, dims))
+        state = ExplicitGPUState{T}(
+            backend, phase_backend, gemm_backend, nSam, nVox, nCha, B, forward_threads, effective_adjoint_threads,
+            upload(Int32.(indices)), upload(sensitivities), upload(bf), upload(prepared),
+            upload(times), upload(vec(fieldmap)[indices]), allocate(Complex{T}, nVox),
+            allocate(Complex{T}, nVox), allocate(Complex{T}, backend===:direct ? (nSam,nPad) : (0,0)),
+            allocate(Complex{T}, backend===:direct ? (0,0) : (nVox,nCha)),
+            allocate(Complex{T}, backend===:direct ? (0,0) : (nVox,nCha)),
+            allocate(Complex{T}, backend===:direct ? (0,0) : (backend in (:cached,:cached_full) ? nSam : B,nVox)),
+            allocate(Complex{T}, cache_rows>0 ? (cache_rows,nVox) : (0,0)),
+            allocate(T, phase_backend===:gemm && backend!==:direct ? (B,nVox) : (0,0)),
+            allocate(Complex{T}, backend===:direct ? (0,0) : (backend===:cached_full ? nSam : B,nCha)), WeakRef[], false)
+        initialize_rows = backend in (:cached, :cached_full) ? nSam : cache_rows
+        if initialize_rows > 0
+            destination = backend in (:cached, :cached_full) ? state.P : state.phase_cache
+            # Write each block to its final cache location without a second complex block.
+            for first_sample in 1:B:initialize_rows
+                rows = first_sample:min(first_sample+B-1, initialize_rows)
+                if phase_backend === :gemm
+                    explicit_gemm!(state, 'T', 'T', one(T), @view(state.kspha[:, rows]),
+                        state.bf, zero(T), @view(state.phase[1:length(rows), :]))
+                end
+                @cuda threads=256 blocks=cld(length(rows)*nVox,256) explicit_phase_kernel!(
+                    @view(destination[rows, :]), state.phase, state.bf, state.kspha,
+                    state.times, state.fieldmap, first_sample, length(rows), phase_backend===:gemm)
             end
-            @cuda threads=256 blocks=cld(length(rows)*nVox,256) explicit_phase_kernel!(
-                @view(destination[rows, :]), state.phase, state.bf, state.kspha,
-                state.times, state.fieldmap, first_sample, length(rows), phase_backend===:gemm)
         end
+        forward = (out, x) -> explicit_gpu_forward!(out, state, x)
+        backward = (out, y) -> explicit_gpu_adjoint!(out, state, y)
+        return ExplicitGPUOp{T,typeof(forward),typeof(backward)}(
+            nSam*nCha, prod(grid.matrixSize), false, false, forward, nothing, backward,
+            0, 0, 0, allocate(Complex{T},0), allocate(Complex{T},0), state)
     end
-    forward = (out, x) -> explicit_gpu_forward!(out, state, x)
-    backward = (out, y) -> explicit_gpu_adjoint!(out, state, y)
-    return ExplicitGPUOp{T,typeof(forward),typeof(backward)}(
-        nSam*nCha, prod(grid.matrixSize), false, false, forward, nothing, backward,
-        0, 0, 0, CUDA.zeros(Complex{T},0), CUDA.zeros(Complex{T},0), state)
 end
 
 function Base.adjoint(op::ExplicitGPUOp{T}) where {T}
@@ -415,6 +420,10 @@ end
 function LinearOperatorCollection.normalOperator(op::ExplicitGPUOp{T}, weights=nothing; kwargs...) where {T}
     activate_explicit_gpu!(op.state)
     diagonal = CuArray(explicit_normal_diagonal(T, weights, op.state.nSam, op.state.nCha))
+    # The normal keeps its copy alive. The parent only needs to find copies
+    # still in use at close, without retaining discarded normal operators.
+    filter!(ref -> !isnothing(ref.value), op.state.normal_diagonals)
+    push!(op.state.normal_diagonals, WeakRef(diagonal))
     normal = (out, x) -> explicit_gpu_normal!(out, op.state, diagonal, x)
     return LinearOperator{Complex{T}}(op.ncol, op.ncol, false, true,
         normal, nothing, normal; S=CuVector{Complex{T}})
@@ -442,11 +451,18 @@ function Base.close(op::ExplicitGPUOp)
     state.released && return nothing
     CUDA.device!(CUDA.device(state.x))
     CUDA.synchronize()
-    for name in fieldnames(typeof(state))
-        value = getfield(state, name)
-        value isa CuArray && CUDA.unsafe_free!(value)
-    end
     state.released = true
+    with_gpu_cleanup() do release
+        for ref in state.normal_diagonals
+            diagonal = ref.value
+            isnothing(diagonal) || release(CUDA.unsafe_free!, diagonal)
+        end
+        empty!(state.normal_diagonals)
+        for name in fieldnames(typeof(state))
+            value = getfield(state, name)
+            value isa CuArray && release(CUDA.unsafe_free!, value)
+        end
+    end
     return nothing
 end
 

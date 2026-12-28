@@ -19,6 +19,7 @@ end
 
 include("prep_kspha.jl")
 include("gpu_workers.jl")
+include("gpu_lifecycle.jl")
 
 include("HighOrderExplicitOp.jl")
 include("HighOrderLowRankOp.jl")

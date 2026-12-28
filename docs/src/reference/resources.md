@@ -1,17 +1,35 @@
 # Resource lifecycle
 
-Resident Explicit operators own CUDA workspaces and optional phase caches.
-CUDA LowRank operators can own channel, readout or rank workers, or a
-batched single-GPU backend. Call `close(op)` after the last use of the
-operator and its derived normals.
+Close the parent operator after the last use of its forward, adjoint and
+normal products. Use the same pattern for Explicit and LowRank.
 
 ## `close`
 
 ```julia
-close(op)
+image = try
+    recon_HOOp(op, data, weights, recParams)
+finally
+    close(op)
+end
 ```
 
-For resident `HighOrderExplicitOp`, `close` synchronizes and releases its workspaces, phase caches, and multi-GPU workers. Derived normals share those resources and must no longer be used. Call it explicitly after `recon_HOOp`.
+Repeated calls to `close(op)` are safe. For operators with
+[persistent GPU workers](/guide/multi-gpu#gpu-workers-and-scheduling),
+each worker releases its arrays and plans on its own device. The coordinator
+collects replies from submitted jobs and waits for all workers to exit.
+If a worker has already stopped, the
+coordinator synchronizes that device and releases its remaining resources.
+Shared host buffers are released last.
+
+If worker setup fails, the constructor logs cleanup errors and rethrows the
+original exception. During shutdown, independent cleanup steps continue after
+a failure. A second `close(op)` does not retry a partially released backend.
+
+For resident `HighOrderExplicitOp`, closing the parent releases the CUDA
+workspaces, including scratch allocated by five-argument `mul!`, phase caches
+and device copies of the weight diagonals held by its normal operators.
+The original weights still belong to the caller.
+Construct a new operator before using this path again.
 
 Array execution and the host-vector CUDA backend have no persistent worker
 backend to shut down. For both, `close` is a no-op. Their captured model
@@ -44,15 +62,13 @@ Close the parent even if it was never applied. Closing a derived low-rank
 normal view alone does not stop the parent's workers.
 
 With four-coil rank scheduling, `close(op)` releases the batched FFT grids,
-interpolation tables and transfer buffers on their owning devices. Closing
-the same operator twice is safe. If setup fails, each worker releases its
-unfinished uploads. The constructor also closes any unused plans, even if
-cleanup on another device fails. It reports the original setup error.
+interpolation tables and transfer buffers. The constructor closes unused
+plans if setup fails, including plans prepared before the factor audit.
 
-Backend release retains the parent's factor arrays. In rank mode and with local coil storage the complete
-factor masters remain in host RAM while referenced. A later use of the parent
-can recreate its backend and required streaming/regeneration queue lazily;
-obtain a fresh normal view after release.
+The LowRank parent retains its factor arrays. In rank mode and with local coil
+storage, the full factors stay in host RAM while referenced. Reusing the
+parent recreates the backend and any required streaming or regeneration
+queue on demand. Obtain a fresh normal view after release.
 
 An owned normal backend (`:channel`, `:readout`, `:rank`, or batched `:single`)
 caches its weights. Standard `:single` execution keeps its existing uncached

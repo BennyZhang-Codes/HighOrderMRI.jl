@@ -86,6 +86,71 @@ function test_explicit_family(arrayType)
     end
 end
 
+@testset "GPU cleanup preserves setup errors and joins all workers" begin
+    H = HighOrderMRI
+    events = Symbol[]
+    @test_logs (:warn, r"GPU cleanup failed during operator setup") begin
+        @test_throws "construction failed" try
+            error("construction failed")
+        catch
+            H.with_gpu_cleanup(; setup_failed=true) do release
+                release(error, "cleanup failed")
+                release(push!, events, :released)
+            end
+            rethrow()
+        end
+    end
+    @test events == [:released]
+
+    # Failure of the first task must not skip the wait on the second one.
+    failed = @async error("worker exited")
+    wait(failed; throw=false)
+    jobs, results = Channel{Any}(1), Channel{Any}(1)
+    # Closing the queue ends the worker even if it never received a job.
+    live = @async begin
+        for _ in jobs
+            yield()
+        end
+        push!(events, :stopped)
+    end
+    workers = [H.DistributedGPUWorker(0, Channel{Any}(1), Channel{Any}(1), failed),
+        H.DistributedGPUWorker(1, jobs, results, live)]
+    @test_throws TaskFailedException H.with_gpu_cleanup() do release
+        release(H.shutdown_distributed_workers!, workers)
+        release(push!, events, :coordinator)
+    end
+    @test events == [:released, :stopped, :coordinator]
+    @test all(w -> istaskdone(w.task) && !isopen(w.jobs), workers)
+end
+
+@testset "GPU dispatch drains replies before reuse" begin
+    H = HighOrderMRI
+    workers = map(1:2) do i
+        jobs, results = Channel{Any}(1), Channel{Any}(1)
+        task = @async for job in jobs
+            put!(results, (:ok, Base.invokelatest(job)))
+        end
+        bind(results, task)
+        H.DistributedGPUWorker(i, jobs, results, task)
+    end
+    try
+        # An invalid first output must not leave a stale second reply.
+        @test_throws InexactError H.run_on_workers!(i -> i / 2, zeros(Int, 2), workers)
+        @test all(w -> !isready(w.results), workers)
+        @test H.run_on_workers!(identity, zeros(Int, 2), workers) == [1, 2]
+
+        close(workers[2].jobs)
+        wait(workers[2].task)
+        for _ in 1:2
+            @test_throws InvalidStateException H.run_on_workers!(identity, zeros(Int, 2), workers)
+        end
+        @test !isready(workers[1].jobs) && !isready(workers[1].results)
+    finally
+        H.shutdown_distributed_workers!(workers)
+    end
+    @test all(w -> istaskdone(w.task), workers)
+end
+
 @testset "Explicit and LowRank family interfaces" begin
     @test !isdefined(HighOrderMRI, :HighOrderOp)
     @test !isdefined(HighOrderMRI, :HighOrderKernelOp)

@@ -118,8 +118,9 @@ recreate these resources lazily. To change normal weights while retaining
 a distributed parent or batched `:single` operator, release the old backend
 first and obtain a fresh normal view. Standard `:single` has no owned backend.
 
-Resident explicit operators require a separate `close(HOOp)` after their
-final use; this keyword handles only low-rank distributed backends.
+`release_backend` applies to distributed LowRank and batched `:single`
+execution. Call `close(HOOp)` separately after the final use of a
+resident Explicit operator.
 
 See [Reconstruction workflow](/guide/reconstruction) for solver configuration
 and [Multi-GPU execution](/guide/multi-gpu) for execution strategies and cleanup.

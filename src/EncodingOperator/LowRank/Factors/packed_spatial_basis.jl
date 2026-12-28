@@ -102,6 +102,8 @@ function _packed_spatial_release!(S::PackedSpatialBasis)
     return nothing
 end
 
+release_worker_buffer!(S::PackedSpatialBasis) = _packed_spatial_release!(S)
+
 Base.copy(S::PackedSpatialBasis) = _packed_spatial_to_backend(S, S.payload isa CuArray ? CuArray : Array)
 
 function _packed_spatial_rank_copy(S::PackedSpatialBasis{T}, ranks,

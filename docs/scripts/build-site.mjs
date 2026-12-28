@@ -19,14 +19,14 @@ function runChecked(run, command, args, options) {
 function prepareInput(root, target, destination, run, env) {
   mkdirSync(destination, { recursive: true })
   if (target.docs_sha) {
-    const archive = runChecked(run, 'git', ['archive', '--format=tar', target.docs_sha, 'docs/src', 'docs/api-map.toml', 'docs/figures'], {
+    const archive = runChecked(run, 'git', ['archive', '--format=tar', target.docs_sha, 'docs/src', 'docs/api-map.toml'], {
       cwd: dirname(root), env, maxBuffer: 32 * 1024 * 1024,
     })
     runChecked(run, 'tar', ['-xf', '-', '-C', destination, '--strip-components=1'], { input: archive, env })
   } else {
-    for (const name of ['src', 'api-map.toml', 'figures']) cpSync(join(root, name), join(destination, name), { recursive: true })
+    for (const name of ['src', 'api-map.toml']) cpSync(join(root, name), join(destination, name), { recursive: true })
   }
-  // Freeze release prose, figures and API mapping. Use the current theme for
+  // Keep each release's Markdown, public assets and API mapping. Use the current theme for
   // every version so the navigation can include releases published later.
   rmSync(join(destination, 'src', '.vitepress'), { recursive: true, force: true })
   cpSync(join(root, 'src', '.vitepress'), join(destination, 'src', '.vitepress'), {

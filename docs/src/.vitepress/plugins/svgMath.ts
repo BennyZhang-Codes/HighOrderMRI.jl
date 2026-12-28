@@ -24,11 +24,13 @@ export const svgMath: Plugin = {
       for (const block of source.trim().split(/\n\s*\n/)) {
         const [key, ...lines] = block.split(/\s+/)
         if (!lines.length || key in labels) this.error(`Invalid equation name: ${key}`)
-        const [svg] = adaptor.tags(doc.convert(lines.join(' '), { display: false }), 'svg')
+        const tex = lines.join(' ')
+        const [svg] = adaptor.tags(doc.convert(tex, { display: false }), 'svg')
         const paths = adaptor.innerHTML(svg)
         if (paths.includes('data-mjx-error') || paths.includes('merror')) this.error(`Cannot typeset ${key} in ${id}`)
         const width = Number(adaptor.getAttribute(svg, 'viewBox').split(' ')[2])
-        labels[key] = { width, paths }
+        // Omit MathJax's colour classes when copying an equation to LaTeX.
+        labels[key] = { width, paths, latex: tex.replace(/\\class\{(?:time|space)\}/g, '') }
       }
       return `export default ${JSON.stringify(labels)}`
     } finally {

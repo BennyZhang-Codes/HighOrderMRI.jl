@@ -102,9 +102,16 @@
                             error("injected generation worker failure")
                         end
                         @test per_readout_relative_error(Array(op*x), Array(reference*x))<1.0f-4
+                        if mode === :channel
+                            # The cache must also release a stopped producer's buffers.
+                            close(worker.jobs)
+                            wait(worker.task)
+                        end
                     finally
                         close(op)
                     end
+                    @test op.readout_cache.generator.released
+                    @test_throws ArgumentError CUDA.device(op.readout_cache.generator.Q)
                 end
                 close(reference)
             end

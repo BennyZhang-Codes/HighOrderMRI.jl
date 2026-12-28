@@ -38,8 +38,8 @@ op = HighOrderExplicitOp(grid, kspha, times;
     block_size=1024,
     phase_cache_bytes=0,
 )
-try
-    image = recon_HOOp(op, CuArray(ComplexF32.(data_matrix)),
+image = try
+    recon_HOOp(op, CuArray(ComplexF32.(data_matrix)),
         CuArray(ComplexF32.(weight_vector)), rec_params)
 finally
     close(op)

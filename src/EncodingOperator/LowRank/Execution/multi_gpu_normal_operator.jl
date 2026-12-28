@@ -555,20 +555,18 @@ function release_multi_gpu_normal_shard!(shard::MultiGPUHighOrderNormalShard)
     # the worker that owns the CUDA context. Its internal allocations are
     # collected once, after every worker has stopped.
     shard.nfftplan = nothing
-    try
-        shard.batched_workspace === nothing || release_highorder_batched_workspace!(shard.batched_workspace)
-    finally
+    with_gpu_cleanup() do release
+        isnothing(shard.batched_workspace) || release(release_highorder_batched_workspace!, shard.batched_workspace)
         shard.batched_workspace = nothing
-        shard.readout_cache === nothing || release_per_readout_cache!(shard.readout_cache)
+        isnothing(shard.readout_cache) || release(release_per_readout_cache!, shard.readout_cache)
         empty!(shard.readout_plans)
 
-        CUDA.unsafe_free!(shard.q)
-        release_highorder_spatial_basis!(shard.basis)
-        CUDA.unsafe_free!(shard.csm)
-        CUDA.unsafe_free!(shard.weights2)
-        CUDA.unsafe_free!(shard.mask_idx)
+        release(release_highorder_spatial_basis!, shard.basis)
+        for buffer in (shard.q, shard.csm, shard.weights2, shard.mask_idx)
+            release(CUDA.unsafe_free!, buffer)
+        end
         for field in fieldnames(typeof(shard.workspace))
-            CUDA.unsafe_free!(getproperty(shard.workspace, field))
+            release(CUDA.unsafe_free!, getproperty(shard.workspace, field))
         end
     end
 
@@ -758,9 +756,6 @@ function MultiGPUHighOrderNormalOp(
                 end
             end
 
-            readout_cache = streamed ? PerReadoutCache(basis_host, op.nfft_traj, nfft_dims;
-                capacity=op.per_readout_cache_size, first_plan=nfftplan) : nothing
-
             q_local = gpu_id == primary_gpu ? view(op.q, :, :) : CuArray(q_host)
             basis_local = if streamed
                 CuMatrix{Complex{T}}(undef, op.nVox, 0)
@@ -791,6 +786,10 @@ function MultiGPUHighOrderNormalOp(
             plan_type = typeof(nfftplan)
             batched === nothing || (nfftplan = nothing)
 
+            # A regenerated cache starts its own worker. Allocate the shard's
+            # scratch first so a failed allocation cannot strand that task.
+            readout_cache = streamed ? PerReadoutCache(basis_host, op.nfft_traj, nfft_dims;
+                capacity=op.per_readout_cache_size, first_plan=nfftplan) : nothing
             MultiGPUHighOrderNormalShard{T,plan_type,typeof(batched),typeof(basis_local)}(
                 gpu_id,
                 channels,
@@ -818,27 +817,22 @@ function MultiGPUHighOrderNormalOp(
             setup_gpus, channel_ranges, readout_ranges, verbose)
     catch
         if !isempty(workers)
-            cleanup = Vector{Nothing}(undef, length(workers))
-            try
-                run_on_workers!(cleanup, workers; phase=:normal_operator_setup_cleanup) do i
-                    if isassigned(shards_any, i) && shards_any[i] isa MultiGPUHighOrderNormalShard
+            with_gpu_cleanup(; setup_failed=true) do release
+                release_gpu_workers!(release, workers, :normal_operator_setup_cleanup) do i
+                    if isassigned(shards_any, i)
                         release_multi_gpu_normal_shard!(shards_any[i])
                     elseif local_channels && isassigned(prepared, i)
-                        release_highorder_batched_cache!(prepared[i].cache; setup_failed=true)
-                        CUDA.unsafe_free!(prepared[i].mask_idx)
+                        try
+                            release_highorder_batched_cache!(prepared[i].cache; setup_failed=true)
+                        finally
+                            CUDA.unsafe_free!(prepared[i].mask_idx)
+                        end
                     else
-                        # A failure can occur after a plan was allocated but
-                        # before the shard was returned to the caller. Wait for
-                        # any submitted work here; unreachable allocations are
-                        # collected after all workers have stopped.
+                        # A plan may have been created before its shard failed.
                         CUDA.device_synchronize(; blocking=true)
                     end
-                    nothing
                 end
-            catch cleanup_error
-                @warn "Failed to clean up a partially constructed multi-GPU normal operator" exception=(cleanup_error, catch_backtrace())
             end
-            shutdown_distributed_workers!(workers)
             # The table barrier can promote these arrays before deployment fails.
             empty!(prepared)
             empty!(shards_any)
@@ -858,103 +852,90 @@ function finish_multi_gpu_normal(op::HighOrderLowRankOp{T}, workers, shards_any,
     shards = Vector{shard_type}(shards_any)
 
     CUDA.device!(primary_gpu)
-    mask_idx = view(first(shards).mask_idx, :)
-    primary_input = CUDA.zeros(Complex{T}, op.nVox)
-    primary_sum = CUDA.zeros(Complex{T}, op.nVox)
+    return with_worker_buffers() do own
+        mask_idx = own(view(first(shards).mask_idx, :))
+        primary_input = own(CUDA.zeros(Complex{T}, op.nVox))
+        primary_sum = own(CUDA.zeros(Complex{T}, op.nVox))
 
-    # Keep transfers topology-independent in the first implementation. These
-    # buffers are reused for every CG iteration, so there are no O(nVox*nGPU)
-    # host allocations in the solve loop.
-    host_input = Vector{Complex{T}}(undef, op.nVox)
-    host_outputs = [Vector{Complex{T}}(undef, op.nVox) for _ = 1:nWorker]
+        # Keep transfers topology-independent in the first implementation. These
+        # buffers are reused for every CG iteration, so there are no O(nVox*nGPU)
+        # host allocations in the solve loop.
+        host_input = Vector{Complex{T}}(undef, op.nVox)
+        host_outputs = [Vector{Complex{T}}(undef, op.nVox) for _ = 1:nWorker]
 
-    state = MultiGPUHighOrderNormalState(
-        workers,
-        shards,
-        distribution,
-        primary_gpu,
-        op.nVox,
-        nGrid,
-        mask_idx,
-        op.mask_idx isa Vector ? op.mask_idx : nothing,
-        primary_input,
-        primary_sum,
-        host_input,
-        host_outputs,
-        false,
-    )
-
-    product = (y, x) -> multi_gpu_normal_prod!(y, state, x)
-    empty_vector = similar(op.Mv, Complex{T}, 0)
-
-    if verbose
-        @info("Multi-GPU normal operator ready",
-            gpus=setup_gpus,
+        state = MultiGPUHighOrderNormalState(
+            workers,
+            shards,
             distribution,
-            channel_ranges=channel_ranges,
-            readout_ranges=readout_ranges,
-            basis_layout=op.basis_layout,
-            temporal_rank=size(op.q, 2),
-            spatial_columns=size(op.basis, 2),
-            nPoint,
-            nVox=op.nVox,
-            transfer=:host_staged,
+            primary_gpu,
+            op.nVox,
+            nGrid,
+            mask_idx,
+            op.mask_idx isa Vector ? op.mask_idx : nothing,
+            primary_input,
+            primary_sum,
+            host_input,
+            host_outputs,
+            false,
         )
-    end
 
-    return MultiGPUHighOrderNormalOp(nGrid, nGrid, false, true, product, nothing, nothing, 0, 0, 0, empty_vector, empty_vector, state)
+        product = (y, x) -> multi_gpu_normal_prod!(y, state, x)
+        empty_vector = similar(op.Mv, Complex{T}, 0)
+
+        if verbose
+            @info("Multi-GPU normal operator ready",
+                gpus=setup_gpus,
+                distribution,
+                channel_ranges=channel_ranges,
+                readout_ranges=readout_ranges,
+                basis_layout=op.basis_layout,
+                temporal_rank=size(op.q, 2),
+                spatial_columns=size(op.basis, 2),
+                nPoint,
+                nVox=op.nVox,
+                transfer=:host_staged,
+            )
+        end
+
+        return MultiGPUHighOrderNormalOp(nGrid, nGrid, false, true, product, nothing, nothing, 0, 0, 0, empty_vector, empty_vector, state)
+    end
 end
 
 
-"""
-    release_multi_gpu_normal_operator!(op::MultiGPUHighOrderNormalOp)
+release_gpu_shard!(state::MultiGPUHighOrderNormalState, i) =
+    release_multi_gpu_normal_shard!(state.shards[i])
 
-Release channel or readout shards on their respective GPUs. Wait for
-the workers to exit before freeing the primary device buffers and
-dropping the last worker references to the NFFT plans.
-"""
-function release_multi_gpu_normal_operator!(op::MultiGPUHighOrderNormalOp{T}) where {T}
-    state = op.state
-    state.released && return nothing
-    # Do not retry a partially completed multi-device cleanup. This mirrors the
-    # distributed-rSVD release path: a CUDA failure can leave a context unusable.
-    state.released = true
-
-    completed = Vector{Nothing}(undef, length(state.workers))
-    try
-        run_on_workers!(completed, state.workers; phase=:normal_operator_release) do i
-            release_multi_gpu_normal_shard!(state.shards[i])
-            nothing
-        end
-    finally
-        try
-            shutdown_distributed_workers!(state.workers)
-        finally
-            CUDA.device!(state.primary_gpu)
-            CUDA.device_synchronize(; blocking=true)
-            CUDA.unsafe_free!(state.mask_idx)
-            CUDA.unsafe_free!(state.primary_input)
-            CUDA.unsafe_free!(state.primary_sum)
-
-            state.mask_host = nothing
-            state.host_input = Complex{T}[]
-            state.host_outputs = Vector{Vector{Complex{T}}}()
-            empty!(state.shards)
-            empty!(state.workers)
-
-            # Workers and their job closures no longer retain NFFT plans, so a
-            # single coordinator-side collection can now release plan-owned
-            # objects safely. Do not call CUDA.reclaim here: unsafe_free!
-            # already returns explicit workspaces to CUDA.jl's reusable pool,
-            # and trimming several device pools during teardown has caused
-            # cuMemFreeAsync/context failures on large multi-GPU workloads.
-            GC.gc(false)
-            CUDA.device!(state.primary_gpu)
-        end
+# Channel, readout and rank workers all reduce into the primary image.
+# Only the worker's mask handle belongs to this backend.
+function release_lowrank_primary!(state)
+    CUDA.device!(state.primary_gpu)
+    CUDA.device_synchronize(; blocking=true)
+    with_gpu_cleanup() do release
+        release(CUDA.unsafe_free!, state.mask_idx)
+        release(CUDA.unsafe_free!, state.primary_input)
+        # Scheduled rank execution reuses the input for the reduction.
+        state.primary_sum === state.primary_input || release(CUDA.unsafe_free!, state.primary_sum)
     end
-
     return nothing
 end
 
+function release_gpu_coordinator!(state::MultiGPUHighOrderNormalState{T}) where {T}
+    try
+        release_lowrank_primary!(state)
+    finally
+        state.mask_host = nothing
+        state.host_input = Complex{T}[]
+        empty!(state.host_outputs)
+        # Drop plan references on the coordinator after the workers exit.
+        # CUDA.jl may reuse the pool on the next construction.
+        GC.gc(false)
+        CUDA.device!(state.primary_gpu)
+    end
+    return nothing
+end
+
+"""Release the channel or readout workers and their primary-device buffers."""
+release_multi_gpu_normal_operator!(op::MultiGPUHighOrderNormalOp) =
+    close_gpu_backend!(op.state, :normal_operator_release)
 
 Base.close(op::MultiGPUHighOrderNormalOp) = release_multi_gpu_normal_operator!(op)

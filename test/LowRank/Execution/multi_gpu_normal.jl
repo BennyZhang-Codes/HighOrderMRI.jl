@@ -87,8 +87,16 @@
             close(second_view)
             @test !cached_backend.state.released
 
+            state = cached_backend.state
+            tasks = [worker.task for worker in state.workers]
             close(source_op)
             @test cached_backend.state.released
+            @test !isempty(tasks) && all(istaskdone, tasks)
+            @test isempty(state.workers) && isempty(state.shards)
+            @test isempty(state.host_input) && isempty(state.host_outputs)
+            for buffer in (state.mask_idx, state.primary_input, state.primary_sum)
+                @test_throws ArgumentError CUDA.device(buffer)
+            end
             @test source_op.normal_backend.operator === nothing
 
             # Closing the parent is idempotent, including when other normal

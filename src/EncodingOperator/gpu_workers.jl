@@ -99,6 +99,8 @@ function DistributedGPUWorker(gpu_id::Int)
         throw(DistributedGPUWorkerError(gpu_id, 0, :startup, payload))
     end
 
+    # Wake the coordinator if a task exits before posting its reply.
+    bind(results, task)
     return DistributedGPUWorker(gpu_id, jobs, results, task)
 end
 
@@ -116,30 +118,46 @@ function run_on_workers!(
     outputs :: AbstractVector,
     workers :: AbstractVector{DistributedGPUWorker};
     phase   :: Symbol = :unspecified,
+    indices = eachindex(workers),
 ) where {F}
 
     @assert length(outputs) == length(workers)
 
-    for i in eachindex(workers)
-        put!(workers[i].jobs, () -> f(i))
+    for i in indices
+        worker = workers[i]
+        isopen(worker.jobs) && !istaskdone(worker.task) ||
+            throw(InvalidStateException("GPU worker $i stopped before $phase", :closed))
     end
 
-    failures = DistributedGPUWorkerError[]
-
-    for i in eachindex(workers)
-        status, payload = take!(workers[i].results)
-
-        if status === :ok
-            outputs[i] = payload
-        elseif status === :error
-            push!(failures, DistributedGPUWorkerError(workers[i].gpu_id, i, phase, payload))
-        else
-            error("Invalid distributed worker response: " * "gpu=$(workers[i].gpu_id), status=$status")
+    # A failed submission or output conversion must not leave old replies
+    # in the one-slot queues used by the next job (including teardown).
+    submitted = 0
+    failure = nothing
+    try
+        for i in indices
+            put!(workers[i].jobs, () -> f(i))
+            submitted += 1
+        end
+    finally
+        for k in 1:submitted
+            i = indices[k]
+            worker = workers[i]
+            try
+                status, payload = take!(worker.results)
+                if status === :ok
+                    outputs[i] = payload
+                elseif status === :error
+                    isnothing(failure) && (failure = DistributedGPUWorkerError(worker.gpu_id, i, phase, payload))
+                else
+                    error("Invalid distributed worker response: gpu=$(worker.gpu_id), status=$status")
+                end
+            catch err
+                isnothing(failure) && (failure = err)
+            end
         end
     end
 
-    isempty(failures) || throw(first(failures))
-
+    isnothing(failure) || throw(failure)
     return outputs
 end
 
@@ -151,13 +169,13 @@ Close the job queues and wait for the worker tasks to exit. Submit
 device-specific cleanup jobs before closing the queues.
 """
 function shutdown_distributed_workers!(workers::AbstractVector{DistributedGPUWorker})
-    for worker in workers
-        isopen(worker.jobs) && close(worker.jobs)
+    with_gpu_cleanup() do release
+        for worker in workers
+            isopen(worker.jobs) && release(close, worker.jobs)
+        end
+        for worker in workers
+            release(wait, worker.task)
+        end
     end
-
-    for worker in workers
-        wait(worker.task)
-    end
-
     return nothing
 end

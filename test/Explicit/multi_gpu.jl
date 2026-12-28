@@ -116,11 +116,29 @@
         end
 
         op = HighOrderExplicitOp(grid, K, times; implementation=:kernel, gpus=ids[1:2], backend=:blocked, block_size=2)
-        @test Array(explicit_gpu_normal(op) * xgpu) ≈ fill(3f0, 4)
+        state = op.gpu_operator.state
+        tasks = [worker.task for worker in state.workers]
+        weights = CUDA.ones(Float32, 3)
+        normal = normalOperator(op, weights)
+        diagonals = [only(shard.op.state.normal_diagonals).value for shard in state.shards]
+        @test Array(normal * xgpu) ≈ fill(3f0, 4)
+        signal = CUDA.ones(ComplexF32, 3)
+        mul!(signal, op, xgpu, 1f0, 1f0)
+        @test Array(signal) ≈ fill(3f0, 3)
+        scratch = (op.Mv, op.Mtu)
+        @test length.(scratch) == (3, 4)
         CUDA.device!(last(ids))
         @test close(op) === nothing
         @test CUDA.deviceid(CUDA.device()) == first(ids)
-        @test all(worker -> istaskdone(worker.task), op.gpu_operator.state.workers)
+        @test length(tasks) == 2 && all(istaskdone, tasks)
+        @test isempty(state.workers) && isempty(state.shards)
+        @test isempty(state.host_input) && isempty(state.host_output) && isempty(state.host_signal)
+        for buffer in (diagonals..., scratch...)
+            @test_throws ArgumentError CUDA.device(buffer)
+        end
+        @test Array(signal) ≈ fill(3f0, 3)
+        @test Array(weights) == ones(Float32, 3)
+        @test_throws ArgumentError mul!(output, normal, xgpu)
         @test close(op) === nothing
     else
         @test_skip "At least two CUDA devices are required"

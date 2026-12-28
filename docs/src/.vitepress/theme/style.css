@@ -1,29 +1,32 @@
-/* The time and space axes in the figures use distinct, high-contrast inks. */
+/* Warm paper and burgundy. The figures keep blue and orange for time and space. */
 :root {
-  --vp-c-bg: #fff;
-  --vp-c-bg-alt: #f4f8fa;
-  --vp-c-bg-soft: #f2f7f9;
-  --vp-c-divider: #d9e4ea;
-  --vp-c-text-1: #1b3446;
-  --vp-c-text-2: #465f71;
-  --vp-c-text-3: #567083;
-  --vp-c-brand-1: #006d6c;
-  --vp-c-brand-2: #005957;
-  --vp-c-brand-3: #006d6c;
-  --vp-c-brand-soft: #dff3ef;
-  --mri-figure-ink: #000;
-  --mri-figure-line: #68727b;
+  --vp-c-bg: #fcfaf5;
+  --vp-c-bg-alt: #f2eee5;
+  --vp-c-bg-soft: #f4f0e8;
+  --vp-c-bg-elv: var(--vp-c-bg);
+  --vp-c-default-soft: var(--vp-c-bg-soft);
+  --vp-c-divider: #dfd9cd;
+  --vp-c-border: var(--vp-c-divider);
+  --vp-c-text-1: #2b2926;
+  --vp-c-text-2: #59544d;
+  --vp-c-text-3: #6b6258;
+  --vp-c-brand-1: #8b283d;
+  --vp-c-brand-2: #691b2a;
+  --vp-c-brand-3: var(--vp-c-brand-1);
+  --vp-c-brand-soft: #f1e0de;
+  --mri-figure-ink: var(--vp-c-text-1);
+  --mri-figure-line: #786e63;
   --mri-field: #285ca6;
   --mri-space: #b14f20;
-  --mri-heading: #0e2c40;
-  --mri-rule: #aed6d5;
-  --mri-tint: #f1f9f8;
-  --vp-code-color: #204f84;
-  --vp-code-bg: #edf3f9;
-  --vp-code-block-bg: #f5f8fb;
+  --mri-heading: #302427;
+  --mri-rule: #b28382;
+  --mri-tint: #f6f2ea;
+  --vp-code-color: #713842;
+  --vp-code-bg: #efeae1;
+  --vp-code-block-bg: var(--vp-c-bg-soft);
   --vp-code-line-height: 1.75;
   --vp-button-brand-text: #fff;
-  --vp-button-brand-hover-text: #fff;
+  --vp-button-brand-hover-text: var(--vp-button-brand-text);
   --vp-button-alt-bg: var(--vp-c-bg);
   --vp-button-alt-border: var(--vp-c-divider);
   --vp-button-alt-hover-border: var(--vp-c-brand-1);
@@ -33,31 +36,28 @@
   --vp-font-family-base: 'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif;
 }
 
+/* Graphite and vermilion. */
 .dark {
-  --vp-c-bg: #0f1c27;
-  --vp-c-bg-alt: #0c1720;
-  --vp-c-bg-soft: #182b39;
-  --vp-c-bg-elv: #1b3040;
-  --vp-c-divider: #2c4455;
-  --vp-c-text-1: #deebf4;
-  --vp-c-text-2: #afc4d4;
-  --vp-c-text-3: #9bb4c7;
-  --vp-c-brand-1: #72ddce;
-  --vp-c-brand-2: #a3efe4;
-  --vp-c-brand-3: #72ddce;
-  --vp-c-brand-soft: #163a40;
-  --mri-figure-ink: var(--vp-c-text-1);
-  --mri-figure-line: #a3adb7;
+  --vp-c-bg: #18191a;
+  --vp-c-bg-alt: #101112;
+  --vp-c-bg-soft: #252628;
+  --vp-c-bg-elv: var(--vp-c-bg-soft);
+  --vp-c-divider: #3b3b3c;
+  --vp-c-text-1: #e7e7e8;
+  --vp-c-text-2: #c5c5c6;
+  --vp-c-text-3: #a9a9ab;
+  --vp-c-brand-1: #ffab91;
+  --vp-c-brand-2: #ffc6b7;
+  --vp-c-brand-soft: #4a2d25;
+  --mri-figure-line: #b8b7b6;
   --mri-field: #9ec6ff;
   --mri-space: #f3ae75;
-  --mri-heading: #f0f8fc;
-  --mri-rule: #305e65;
-  --mri-tint: #132b35;
-  --vp-code-color: #b4d3ff;
-  --vp-code-bg: #203548;
-  --vp-code-block-bg: #102332;
-  --vp-button-brand-text: #082736;
-  --vp-button-brand-hover-text: #092c39;
+  --mri-heading: #f6f6f5;
+  --mri-rule: #756c66;
+  --mri-tint: #212224;
+  --vp-code-color: #f0cec4;
+  --vp-code-bg: #2c2d2e;
+  --vp-button-brand-text: #16181a;
 }
 
 /* Home */
@@ -148,7 +148,21 @@
 /* Navigation and reading column */
 .VPNavBarTitle .title { color: var(--mri-heading); font-weight: 680; letter-spacing: -.022em; }
 .VPNavBarTitle .logo { width: 28px; height: 28px; margin-right: 10px; }
-.VPNav .VPNavBar.home { background: var(--vp-c-bg); border-bottom: 1px solid var(--vp-c-divider); }
+.VPNav .VPNavBar.home { background: var(--vp-nav-bg-color); border-bottom: 1px solid var(--vp-c-divider); }
+.dark .VPNav .VPNavBar {
+  --vp-nav-bg-color: #0f1011;
+  --vp-c-bg-alt: #333437;
+  --vp-c-bg-elv: #292a2c;
+  --vp-c-text-1: #f6f6f4;
+  --vp-c-text-2: #d4d4d3;
+  --vp-c-text-3: #c2c2c2;
+  --vp-c-divider: #494a4b;
+  --mri-heading: #fff;
+  background-color: var(--vp-nav-bg-color);
+}
+.dark .VPNavBar .VPNavBarTitle .title { border-color: transparent; }
+.dark .VPNavBar .divider-line { background: transparent; }
+.dark .VPNavBar .VPSwitch .check { background: #424347; }
 .VPNavBar .VPNavBarSearchButton { border-color: var(--vp-c-divider); }
 .VPSidebar .group + .group { margin-top: 0; }
 .VPSidebar .group { padding-bottom: 14px; }
@@ -188,7 +202,6 @@
 .vp-doc h3 { letter-spacing: -.018em; line-height: 1.4; }
 .vp-doc p, .vp-doc li { line-height: 1.74; }
 .vp-doc a { text-decoration-thickness: 1px; text-underline-offset: .2em; }
-.vp-doc .figure-link { color: var(--mri-field); text-decoration: underline; text-underline-offset: .2em; }
 .vp-doc strong { color: var(--mri-heading); font-weight: 620; }
 .vp-doc :not(pre) > code { font-size: .87em; overflow-wrap: anywhere; padding: .14em .32em; }
 .vp-doc div[class*='language-'] { border: 1px solid var(--vp-c-divider); }
@@ -237,7 +250,7 @@
 }
 .method-tree li:not(:last-child)::after { height: calc(100% + .6em); border-bottom: none; }
 
-/* Equations, tables and citations should scroll locally, never the page. */
+/* Allow long display equations to scroll without adding scrollbars to symbols. */
 .vp-doc mjx-container[jax='SVG'][display='true'] {
   max-width: 100%;
   margin-block: 1.2em !important;
@@ -246,19 +259,38 @@
   border-radius: 3px 7px 7px 3px;
   background: var(--mri-tint);
   color: var(--mri-heading);
-  overflow: auto;
+  overflow: auto hidden;
 }
 .vp-doc mjx-container[jax='SVG'][display='true'] > svg { max-width: none; }
 .vp-doc mjx-container[jax='SVG']:not([display]) {
   display: inline-block;
   max-width: 100%;
-  vertical-align: middle;
-  overflow-x: auto;
+  vertical-align: baseline;
+  overflow: visible;
 }
-.vp-doc mjx-container:focus-visible, .vp-doc a:focus-visible {
+.vp-doc mjx-container:not([display]) > svg { max-width: 100%; height: auto; }
+.vp-doc [data-latex][role='button'] { cursor: copy; }
+.vp-doc dialog g[data-latex] { pointer-events: bounding-box; }
+.vp-doc mjx-container[data-latex]:hover { background: var(--vp-c-brand-soft); }
+.vp-doc dialog g[data-latex]:hover { color: var(--vp-c-brand-1); }
+.vp-doc [data-latex]:focus-visible, .vp-doc a:focus-visible {
   outline: 2px solid var(--vp-c-brand-1);
   outline-offset: 3px;
 }
+.math-copy-notice, .math-copy-source {
+  position: fixed;
+  z-index: 100;
+  bottom: 24px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 6px 14px;
+  border-radius: 4px;
+  color: var(--vp-c-bg);
+  background: var(--vp-c-text-1);
+  font-size: 14px;
+}
+.math-copy-notice { pointer-events: none; }
+.math-copy-source { width: min(90vw, 36rem); height: 7rem; }
 .vp-doc table {
   display: block;
   overflow-x: auto;
@@ -274,7 +306,6 @@
 .vp-doc td { min-width: 7rem; }
 .vp-doc td:has(> mjx-container:only-child) { min-width: auto; }
 .vp-doc td mjx-container { max-width: none !important; }
-.vp-doc mjx-container:not([display]) > svg { max-width: none; }
 .vp-doc a[href*="/references#ref-"] {
   white-space: nowrap;
   font-variant-numeric: tabular-nums;

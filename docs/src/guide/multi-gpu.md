@@ -1,5 +1,6 @@
 <script setup>
 import MultiGPUFigure from '../.vitepress/theme/MultiGPUFigure.vue'
+import CoilRankFigure from '../.vitepress/theme/CoilRankFigure.vue'
 </script>
 
 # Multi-GPU execution
@@ -31,6 +32,9 @@ distribution, each participating GPU needs the complete signal $s_c$ for coil
 $c$ before applying its local adjoint. Using only $s_{c,g}$ would omit the
 [cross-rank terms](#cross-rank-terms-and-communication) from the other GPUs.
 
+The [coil–rank example](#four-coil-example) combines these two layouts.
+It shows which coil signals stay on one GPU and which require a host sum.
+
 ## Choose a decomposition
 
 | Operator and stage | Selection | Distributed work and storage |
@@ -60,8 +64,7 @@ reproducibility conditions.
 
 ## Runtime requirements
 
-This command starts Julia with two visible GPUs, two worker threads and a
-coordinator thread.
+This command makes two GPUs visible to Julia and starts three Julia threads.
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 julia --threads=3 --project=.
@@ -82,9 +85,31 @@ CUDA.functional() || error("CUDA is not functional")
 collect(CUDA.devices())
 ```
 
-Provide at least one default Julia thread per active GPU worker for effective
-concurrent submission. An additional coordinator thread is useful. Fewer threads
-can serialize transfers and kernel submission. GPU IDs must be unique.
+Use distinct GPU IDs. Allow one Julia thread per active GPU and one more
+for coordination. Julia schedules the worker tasks on the default thread
+pool. Each worker selects its CUDA device, but has no dedicated CPU thread.
+Too few threads can serialize transfers and kernel launches.
+
+## GPU workers and scheduling
+
+The operator determines how to divide the work. Resident Explicit and
+distributed LowRank use the same worker queues to run that work. Each
+active GPU has a Julia task that owns its local arrays and plans. The
+coordinator sends jobs to the workers and collects their replies before
+reporting an error.
+
+| Execution path | When workers start | How work is divided |
+|---|---|---|
+| Legacy Explicit | Temporary tasks for each product | Masked voxels |
+| Resident Explicit on multiple GPUs | During construction | Contiguous sample ranges |
+| LowRank with `:channel` or `:readout` | First normal request. Local coil storage can start workers on the first forward or adjoint call. | Coils or readouts |
+| LowRank with `:rank` | First product or normal request. Fixed-rank Packed24 W-CUR can start workers during construction. | Modes, optionally assigned separately for each coil |
+
+For LowRank, `normal_distribution` selects the decomposition. Within
+the [pruned rank path](#pruned-fft-on-rank-workers), `normal_options.schedule`
+assigns individual coil–mode pairs. The automatic schedule is `:coil_rank`.
+The [four-coil schedule](#four-coil-example) requires an explicit selection.
+See [resource lifecycle](#resource-lifecycle) for reuse and cleanup.
 
 ## Legacy explicit encoding: voxel decomposition
 
@@ -400,17 +425,45 @@ Rebuild older PTX files if they lack the fused rank kernels.
 Use `:coil_rank_compact` when memory limits the number of resident columns.
 With only one or two workers the single-coil schedules can reduce to a rank split.
 
-The [four-coil schedule](/guide/accelerated-nufft#four-coil-rank-workers)
-requires complete groups of four and at least two modes. It uses up to
-`min(length(gpus), shared_rank, nCha ÷ 4 + 1)` workers. For example, with
-five GPUs, 32 coils and rank 14, each secondary GPU gets two groups.
-The primary GPU evaluates the first 6, 6, 6 and 5 modes of the four shared
-groups, respectively. Each secondary GPU evaluates the remaining modes of
-its shared group and all 14 modes of its other group. Only the four shared
-groups need a host sum during a normal product. Each worker keeps its
-assigned coil maps on the device. The split targets the average number of
-coil–mode pairs per GPU. If workers own different numbers of groups,
-their workloads can still differ.
+### Four-coil example
+
+Consider 32 coils, 14 modes and five GPUs. With `:balanced`, every GPU
+computes part of every coil signal. The
+[four-coil schedule](/guide/accelerated-nufft#four-coil-rank-workers)
+gives each secondary GPU two batches of four coils. It shares the first
+batch with GPU 0 and handles the second on its own.
+
+<CoilRankFigure />
+
+**Figure 2. Where does each coil signal travel?**
+(a) Read across a row to see who computes modes 1–14 for each of four
+coils. On the right, GPU 0 and GPU 1 split coils 1–4 at mode 6. GPU 1
+handles all modes for coils 5–8. Blue rows stay on one GPU.
+(b) For coil 5, the rank split sends five partial signals to the host
+and returns the sum to all five GPUs. With four-coil batching, GPU 1
+already has the complete signal. Both schedules preserve the
+[cross-rank terms](#cross-rank-terms-and-communication) and sum the five
+partial images on the host.
+
+| Schedule | Coils requiring a signal sum | GPUs contributing to each such sum | Coil–mode pairs per GPU (0–4) |
+|:--|--:|--:|:--|
+| `:balanced` | 32 | 5 | 64, 96, 96, 96, 96 |
+| `:coil_rank` | 32 | 3 | 64, 96, 96, 96, 96 |
+| `:coil_rank_batched` | 16 | 2 | 92, 88, 88, 88, 92 |
+
+All three schedules evaluate **448 coil–mode pairs** per forward or adjoint
+application. For one normal product, the signal data sent to the host drop
+from $32 \times 5 = 160$ to $16 \times 2 = 32$ coil vectors. The same
+counts apply on the way back. This 80% reduction applies only to coil
+signals. Image transfers and FFT work remain. Each secondary GPU stores
+all 14 modes and uses four FFT grids, so check device memory before
+selecting `:coil_rank_batched`.
+
+### Four-coil buffers and setup
+
+`:coil_rank_batched` requires complete groups of four and at least two
+modes. It uses up to `min(length(gpus), shared_rank, nCha ÷ 4 + 1)` workers.
+Each worker keeps its assigned coil maps on the device.
 
 The four-coil transfer buffers hold two four-coil ADC blocks per secondary
 GPU, one masked input image and one masked output per worker. For `p` workers,
@@ -593,7 +646,8 @@ release_highorder_normal_backend!(op)  # Keep the parent and its source queue fo
 close(op)                              # After the final use, also close the queue.
 ```
 
-The release stops workers and releases their device arrays and plans. Rank and
+Resident Explicit and distributed LowRank [release each shard on its GPU](/reference/resources#close)
+and wait for all workers to exit before releasing shared host buffers. Rank and
 local coil operators retain the complete factors on the host until all
 references to those arrays are gone. A later use of
 the parent operator recreates its backend lazily. For distributed modes and
@@ -625,6 +679,8 @@ Freed worker buffers can still count towards the process memory shown by
 ## Implementation sources
 
 See the [current source layout](/guide/operators#implementation-paths).
+Both operator families use `gpu_workers.jl` for task dispatch and
+`gpu_lifecycle.jl` for cleanup.
 The rank schedule, transfer pipeline and shard operations live in
 `LowRank/Execution/` alongside the channel and readout backends.
 `LowRank/Basis/incremental_distributed.jl` contains the distributed basis update.

@@ -4,10 +4,7 @@ import { mermaidPlugin } from './plugins/vitepress-mermaid/index.ts'
 import { svgMath } from './plugins/svgMath.ts'
 
 const icon = 'data:image/svg+xml,' + encodeURIComponent(
-  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36">' +
-  '<rect width="36" height="36" rx="10" fill="#0c3447"/>' +
-  '<path d="M18 18c0-2.5 4.4-2.5 4.4.7 0 5.6-9.4 5.8-9.4-1 0-8.7 14.1-8.7 14.1 1 0 12-19.1 12.4-19.1-1C8 6 22 2.7 29 11" stroke="#78ecda" fill="none" stroke-linecap="round" stroke-width="2.1"/>' +
-  '<circle cx="18" cy="18" r="1.7" fill="white"/></svg>',
+  readFileSync(new URL('./theme/HighOrderMRI.svg', import.meta.url), 'utf8'),
 )
 const siteUrl = 'https://bennyzhang-codes.github.io/HighOrderMRI.jl'
 const docsVersion = process.env.DOCS_VERSION || 'dev'
@@ -90,13 +87,24 @@ export default defineConfig({
   },
   lastUpdated: !candidatePreview,
   head: [
-    ['meta', { name: 'theme-color', content: '#0c3447' }],
+    ['meta', { name: 'theme-color', content: '#fcfaf5', media: '(prefers-color-scheme: light)' }],
+    ['meta', { name: 'theme-color', content: '#0f1011', media: '(prefers-color-scheme: dark)' }],
     ['link', { rel: 'icon', href: icon }],
   ],
   markdown: {
     math: true,
     config(md) {
       md.use(mermaidPlugin)
+      // Keep the original TeX. MathJax renders glyphs as SVG paths.
+      for (const rule of ['math_inline', 'math_block']) {
+        const render = md.renderer.rules[rule]!
+        md.renderer.rules[rule] = (tokens, i, options, env, self) => {
+          const source = md.utils.escapeHtml(tokens[i].content.trim())
+          const tab = rule === 'math_inline' ? ' tabindex="0"' : ''
+          return render(tokens, i, options, env, self).replace(/^<mjx-container /,
+            () => `<mjx-container data-latex="${source}" role="button" title="Copy LaTeX"${tab} `)
+        }
+      }
       const originalLink = md.renderer.rules.link_open
       md.renderer.rules.link_open = (tokens, index, options, env, self) => {
         const token = tokens[index]

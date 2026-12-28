@@ -81,8 +81,8 @@ function SpatialFactorGenerator(source::RegeneratedSpatialBasis{T}, destinations
     stream::CuStream) where {T}
     # Capture pointers on the consumer stream, before producer aliases exist.
     pointers = pointer.(destinations)
-    worker = DistributedGPUWorker(CUDA.deviceid(CUDA.device()))
     result = Vector{Any}(undef, 1)
+    worker = DistributedGPUWorker(CUDA.deviceid(CUDA.device()))
     try
         run_on_workers!(result, [worker]; phase=:factor_generator_setup) do _
             CUDA.stream!(stream) do
@@ -99,7 +99,9 @@ function SpatialFactorGenerator(source::RegeneratedSpatialBasis{T}, destinations
         CUDA.synchronize(stream)
         return result[1]::SpatialFactorGenerator{T}
     catch
-        shutdown_distributed_workers!([worker])
+        with_gpu_cleanup(; setup_failed=true) do release
+            release(shutdown_distributed_workers!, [worker])
+        end
         rethrow()
     end
 end
@@ -127,19 +129,15 @@ end
 
 function Base.close(generator::SpatialFactorGenerator)
     generator.released && return nothing
-    try
-        acknowledgements = Vector{Nothing}(undef, 1)
-        run_on_workers!(acknowledgements, [generator.worker]; phase=:factor_generator_release) do _
+    generator.released = true
+    with_gpu_cleanup() do release
+        release_gpu_workers!(release, [generator.worker], :factor_generator_release) do _
             for array in (generator.Q, generator.Z, generator.times, generator.fieldmap,
                 generator.bf, generator.kspha_t, generator.intermediate)
                 CUDA.unsafe_free!(array)
             end
             foreach(CUDA.unsafe_free!, generator.destinations)
-            nothing
         end
-    finally
-        generator.released = true
-        shutdown_distributed_workers!([generator.worker])
     end
     return nothing
 end

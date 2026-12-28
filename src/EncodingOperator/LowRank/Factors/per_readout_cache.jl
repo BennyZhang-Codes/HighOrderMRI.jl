@@ -58,15 +58,19 @@ function PerReadoutCache(
     staging = [Matrix{Complex{T}}(undef, size(source, 1), rank)]
     foreach(CUDA.pin, staging)
     copy_stream = CuStream(; flags=CUDA.STREAM_NON_BLOCKING)
-    generator = source isa RegeneratedSpatialBasis ? SpatialFactorGenerator(source, basis, copy_stream) : nothing
-    return PerReadoutCache{T,typeof(first_plan)}(
-        source, generator, nodes, basis, staging, plans, copy_stream,
+    cache = PerReadoutCache{T,typeof(first_plan)}(
+        source, nothing, nodes, basis, staging, plans, copy_stream,
         [CuEvent() for _ in 1:nSlot], [CuEvent() for _ in 1:nSlot],
         [CuEvent() for _ in 1:nSlot], [CuEvent() for _ in 1:nSlot],
         zeros(Int, nSlot), fill(false, nSlot), fill(false, nSlot), fill(false, nSlot),
         [CuEvent() for _ in 1:nSlot], [CuEvent() for _ in 1:nSlot], fill(false, nSlot), 0,
         rank, CUDA.deviceid(CUDA.device()), 0, 0, 0.0, 0.0, 0.0, 0, 0, 0.0, 0.0, false,
     )
+    # Start the producer only after all slots and events are ready.
+    if source isa RegeneratedSpatialBasis
+        cache.generator = SpatialFactorGenerator(source, basis, copy_stream)
+    end
+    return cache
 end
 
 function collect_per_readout_copy_time!(cache::PerReadoutCache, slot::Int)
@@ -224,14 +228,19 @@ function release_per_readout_cache!(cache::PerReadoutCache)
     for slot in eachindex(cache.basis)
         cache.used[slot] && CUDA.synchronize(cache.consumed[slot])
     end
-    cache.generator === nothing || close(cache.generator)
-    for slot in eachindex(cache.basis)
-        CUDA.unsafe_free!(cache.basis[slot])
-    end
-    empty!(cache.basis)
-    empty!(cache.staging)
-    empty!(cache.plans)
-    cache.source = nothing
     cache.released = true
+    try
+        with_gpu_cleanup() do release
+            isnothing(cache.generator) || release(close, cache.generator)
+            for buffer in cache.basis
+                release(CUDA.unsafe_free!, buffer)
+            end
+        end
+    finally
+        empty!(cache.basis)
+        empty!(cache.staging)
+        empty!(cache.plans)
+        cache.source = nothing
+    end
     return nothing
 end

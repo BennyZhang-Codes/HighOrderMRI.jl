@@ -367,16 +367,15 @@ function release_rank_shared_shard!(shard::RankSharedShard)
     shard.released = true
     CUDA.device!(shard.gpu_id)
     CUDA.device_synchronize(; blocking=true)
-    try
-        isnothing(shard.execution) || close(shard.execution)
-    finally
+    with_gpu_cleanup() do release
+        isnothing(shard.execution) || release(close, shard.execution)
         shard.nfftplan = nothing
-        release_highorder_spatial_basis!(shard.basis)
+        release(release_highorder_spatial_basis!, shard.basis)
         for field in (:q, :csm, :coil, :mask_idx, :weights2, :sqrt_weights)
-            CUDA.unsafe_free!(getproperty(shard, field))
+            release(CUDA.unsafe_free!, getproperty(shard, field))
         end
         for field in fieldnames(typeof(shard.workspace))
-            CUDA.unsafe_free!(getproperty(shard.workspace, field))
+            release(CUDA.unsafe_free!, getproperty(shard.workspace, field))
         end
     end
     return nothing
@@ -633,33 +632,19 @@ function RankSharedNormalOp(parent::HighOrderLowRankOp{T}; grids=nothing, pendin
         end
     catch
         if !isempty(workers)
-            done = Vector{Nothing}(undef, length(workers))
-            try
-                run_on_workers!(done, workers; phase=:rank_shared_setup_cleanup) do i
+            with_gpu_cleanup(; setup_failed=true) do release
+                release_gpu_workers!(release, workers, :rank_shared_setup_cleanup) do i
                     if isassigned(shards_any, i)
                         release_rank_shared_worker!(shards_any[i], pipeline, i)
                     else
                         CUDA.device_synchronize(; blocking=true)
-                        # A completed shard owns its upload. Only unclaimed
-                        # slots need cleanup if planning or binding failed.
+                        # Only unclaimed uploads remain after a failed bind.
                         if !isnothing(staged) && isassigned(staged, i)
                             foreach(release_projection_storage!, staged[i])
                         end
                     end
-                    nothing
                 end
-            catch cleanup_error
-                @warn "Failed to release incomplete rank workers" exception=(cleanup_error, catch_backtrace())
-            end
-            try
-                shutdown_distributed_workers!(workers)
-            catch err
-                @warn "Failed to stop rank workers during setup" exception=(err, catch_backtrace())
-            end
-            try
-                isnothing(pipeline) || close(pipeline)
-            catch err
-                @warn "Failed to release the rank pipeline during setup" exception=(err, catch_backtrace())
+                isnothing(pipeline) || release(close, pipeline)
             end
             GC.gc(false)
         end
@@ -1044,9 +1029,15 @@ function rank_shared_forward!(output, state::RankSharedState{T}, x) where {T}
 end
 
 
-function release_rank_shared_host!(state::RankSharedState{T}) where {T}
+release_gpu_shard!(state::RankSharedState, i) =
+    release_rank_shared_worker!(state.shards[i], state.pipeline, i)
+
+function release_gpu_coordinator!(state::RankSharedState{T}) where {T}
     try
-        isnothing(state.pipeline) || close(state.pipeline)
+        with_gpu_cleanup() do release
+            release(release_lowrank_primary!, state)
+            isnothing(state.pipeline) || release(close, state.pipeline)
+        end
     finally
         # A stale normal view can still hold this state. Drop only scratch
         # storage, leaving the parent's host factors, coil maps and nodes intact.
@@ -1057,8 +1048,6 @@ function release_rank_shared_host!(state::RankSharedState{T}) where {T}
         state.host_signal = Complex{T}[]
         empty!(state.host_signals)
         empty!(state.host_outputs)
-        empty!(state.workers)
-        empty!(state.shards)
         GC.gc(false)
     end
     return nothing
@@ -1072,31 +1061,7 @@ Synchronize and release each rank shard on its own GPU. Join the workers
 before releasing the primary device buffers and the pipeline's pinned
 host memory. The parent operator retains its host factors and coil maps.
 """
-function release_multi_gpu_normal_operator!(normal::RankSharedNormalOp{T}) where {T}
-    state = normal.state
-    state.released && return nothing
-    state.released = true
-    try
-        run_on_workers!(state.completed, state.workers; phase=:rank_shared_release) do i
-            release_rank_shared_worker!(state.shards[i], state.pipeline, i)
-        end
-    finally
-        try
-            shutdown_distributed_workers!(state.workers)
-        finally
-            try
-                CUDA.device!(state.primary_gpu)
-                CUDA.device_synchronize(; blocking=true)
-                CUDA.unsafe_free!(state.mask_idx)
-                CUDA.unsafe_free!(state.primary_input)
-                # Some layouts reuse the input buffer for the reduction.
-                state.primary_sum === state.primary_input || CUDA.unsafe_free!(state.primary_sum)
-            finally
-                release_rank_shared_host!(state)
-            end
-        end
-    end
-    return nothing
-end
+release_multi_gpu_normal_operator!(normal::RankSharedNormalOp) =
+    close_gpu_backend!(normal.state, :rank_shared_release)
 
 Base.close(normal::RankSharedNormalOp) = release_multi_gpu_normal_operator!(normal)

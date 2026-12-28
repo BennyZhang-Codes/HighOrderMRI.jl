@@ -1,14 +1,31 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { nextTick, ref } from 'vue'
 
 defineProps<{ name: string; title: string; description: string; viewBox: string }>()
 const preview = ref<HTMLDialogElement>()
+const enlarged = ref(false)
+
+async function enlarge() {
+  enlarged.value = true
+  await nextTick()
+  // Only the enlarged diagram exposes individual equations as copy targets.
+  preview.value?.querySelectorAll('g[data-latex]').forEach(equation => {
+    equation.setAttribute('tabindex', '0')
+    equation.setAttribute('role', 'button')
+    equation.setAttribute('aria-label', 'Copy LaTeX: ' + equation.getAttribute('data-latex'))
+  })
+  preview.value?.showModal()
+}
 </script>
 
 <template>
-  <figure class="method-figure" :aria-label="title">
+  <figure class="method-figure" :aria-label="title" :style="{
+    '--arrow': 'url(#' + name + '-flow)',
+    '--residual-arrow': 'url(#' + name + '-residual)',
+    '--spatial-arrow': 'url(#' + name + '-spatial)',
+  }">
     <button type="button" class="overview" :aria-label="`Enlarge the ${title} diagram`"
-            aria-haspopup="dialog" @click="preview?.showModal()">
+            aria-haspopup="dialog" @click="enlarge">
       <svg :viewBox="viewBox" role="img" :aria-label="description">
         <defs>
           <marker v-for="kind in ['flow', 'residual', 'spatial']" :id="name + '-' + kind" :key="kind"
@@ -16,21 +33,17 @@ const preview = ref<HTMLDialogElement>()
             <path d="M0 0L11 4L0 8L2.5 4Z" :class="kind" />
           </marker>
         </defs>
-        <g :id="name + '-workflow'" :style="{
-          '--arrow': 'url(#' + name + '-flow)',
-          '--residual-arrow': 'url(#' + name + '-residual)',
-          '--spatial-arrow': 'url(#' + name + '-spatial)',
-        }">
+        <g :id="name + '-workflow'">
           <slot />
         </g>
       </svg>
-      <span class="figure-link">Enlarge the diagram</span>
     </button>
-    <dialog ref="preview" :aria-label="title" @click.self="preview?.close()">
+    <dialog ref="preview" :aria-label="title" @click.self="preview?.close()" @close="enlarged = false">
       <button type="button" class="close" @click="preview?.close()">Close</button>
       <div class="canvas" tabindex="0">
-        <svg :viewBox="viewBox" role="img" :aria-label="description">
-          <use :href="'#' + name + '-workflow'" />
+        <!-- Render the shapes directly so scoped styles apply inside the dialog. -->
+        <svg v-if="enlarged" :viewBox="viewBox" role="group" :aria-label="description">
+          <g><slot /></g>
         </svg>
       </div>
     </dialog>
@@ -39,8 +52,7 @@ const preview = ref<HTMLDialogElement>()
 
 <style scoped>
 .method-figure { margin: 20px 0 12px; }
-.overview { display: block; width: 100%; cursor: zoom-in; text-align: right; }
-.figure-link { font-size: 14px; }
+.overview { display: block; width: 100%; cursor: zoom-in; }
 dialog {
   width: min(1380px, 96vw);
   margin: auto;
@@ -84,5 +96,4 @@ svg :deep(.spatial-matrix) {
   stroke-width: 1.3;
 }
 svg :deep(.grid) { stroke: var(--mri-figure-line); stroke-width: .8; opacity: .45; }
-@media print { .figure-link { display: none; } }
 </style>

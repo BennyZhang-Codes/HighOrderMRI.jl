@@ -586,9 +586,11 @@ shape `(nVox,shared_rank)`. For per-readout layout, `q` has shape
 Rank mode and `channel_storage=:local` keep `q`, `basis` and `csm` on the host.
 Solver vectors reside on the primary GPU. The allocating expression `op*x` follows
 `q` and therefore returns a host vector. `mul!` accepts a preallocated GPU
-output. For CUDA `recon_HOOp`, explicitly place data and raw weights on the
-primary GPU. With `channel_storage=:local`, CGNR and `NoNormalization()`,
-a CPU data matrix and raw weights are also supported.
+output. For CUDA `recon_HOOp`, place data and raw weights on the primary GPU.
+With `channel_storage=:local` or a pruned rank schedule, CGNR with
+`NoNormalization()` also accepts a CPU data matrix and raw weights.
+Use a zero initial image for this host input path and for all scheduled
+rank solves.
 
 `recon_HOOp` receives raw weights `w` and constructs `Aᴴ diag(abs2(w)) A`.
 A direct optimized `normalOperator(op,D)` instead expects real, nonnegative

@@ -82,8 +82,47 @@ end
         times = zeros(Float32, 3)
         op = HighOrderExplicitOp(grid, kspha, times; implementation=:kernel,
             gpus=[0], backend=:blocked, block_size=2)
-        @test Array(op * CUDA.ones(ComplexF32, 4)) ≈ fill(2f0, 3)
+        x = CUDA.ones(ComplexF32, 4)
+        @test Array(op * x) ≈ fill(2f0, 3)
+        weights = CuArray(Float32[1, 2, 3])
+        normal = normalOperator(op, weights)
+        unit = normalOperator(op)
+        diagonals = [ref.value for ref in op.gpu_operator.state.normal_diagonals]
+        @test length(diagonals) == 2
+        @test Array(normal * x) ≈ fill(6f0, 4)
+        @test Array(unit * x) ≈ fill(3f0, 4)
         close(op)
+        @test isempty(op.gpu_operator.state.normal_diagonals)
+        for diagonal in diagonals
+            @test_throws ArgumentError CUDA.device(diagonal)
+        end
+        @test Array(weights) == Float32[1, 2, 3]
+        @test_throws ArgumentError mul!(similar(x), normal, x)
+
+        # LinearOperators shares both scratch handles on a square operator.
+        square = HighOrderExplicitOp(grid, zeros(Float32, size(kspha, 1), 4), zeros(Float32, 4);
+            implementation=:kernel, gpus=[0], backend=:blocked, block_size=2)
+        scratch = try
+            mul!(copy(x), square, x, 1f0, 1f0)
+            @test square.Mv === square.Mtu && length(square.Mv) == 4
+            square.Mv
+        finally
+            close(square)
+        end
+        @test_throws ArgumentError CUDA.device(scratch)
+        @test close(square) === nothing
+
+        # A failed allocation sequence owns only the registered handles.
+        partial = CuArray[]
+        @test_throws "setup failed" HighOrderMRI.with_worker_buffers() do own
+            push!(partial, own(view(weights, :)), own(similar(x)))
+            error("setup failed")
+        end
+        @test length(partial) == 2
+        for buffer in partial
+            @test_throws ArgumentError CUDA.device(buffer)
+        end
+        @test Array(weights) == Float32[1, 2, 3]
         @test_throws ArgumentError HighOrderExplicitOp(grid, kspha, times; implementation=:kernel, gpus=[999])
     else
         @test_skip "CUDA is not functional"

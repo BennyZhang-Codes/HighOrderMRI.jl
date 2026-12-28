@@ -48,27 +48,3 @@ function free_pinned_buffers!(buffers; setup_failed=false)
     end
     return nothing
 end
-
-# Record each allocation until the completed worker takes ownership. On a
-# setup error, queued copies must finish before their buffers can be freed.
-function with_worker_buffers(f)
-    buffers = Union{CuArray,PackedSpatialBasis}[]
-    own(a) = (push!(buffers, a); a)
-    try
-        return f(own)
-    catch
-        try
-            CUDA.device_synchronize(; blocking=true)
-        catch err
-            @warn "Failed to synchronize a worker during setup cleanup" exception=(err, catch_backtrace())
-        end
-        for buffer in Iterators.reverse(buffers)
-            try
-                release_projection_storage!(buffer)
-            catch err
-                @warn "Failed to release a worker buffer during setup" exception=(err, catch_backtrace())
-            end
-        end
-        rethrow()
-    end
-end
