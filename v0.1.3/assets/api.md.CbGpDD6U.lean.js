@@ -1,0 +1,1 @@
+import{gt as e,nt as t,o as n,rt as r}from"./chunks/framework.DulqDUQq.js";var i=JSON.parse(`{"title":"API reference","description":"","frontmatter":{},"headers":[],"relativePath":"api.md","filePath":"api.md","lastUpdated":0}`),a={name:`api.md`};function o(n,i,a,o,s,c){return e(),t(`div`,null,[...i[0]||=[r("",18)]])}var s=n(a,[[`render`,o]]);export{i as __pageData,s as default};
