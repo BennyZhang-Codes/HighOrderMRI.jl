@@ -1,8 +1,8 @@
 # This file is machine-generated - editing it directly is not advised
 
-julia_version = "1.12.6"
+julia_version = "1.12.7"
 manifest_format = "2.0"
-project_hash = "04b2a445fad1ee087aa05788ba829869063deab4"
+project_hash = "1284d6bef5ae9dacfdc9aacacbc4eef06800abdc"
 
 [[deps.AbstractFFTs]]
 deps = ["LinearAlgebra"]
@@ -238,10 +238,10 @@ uuid = "d1e2174e-dfdc-576e-b43e-73b79eb1aca8"
 version = "0.4.4+1"
 
 [[deps.CUDA_Driver_jll]]
-deps = ["Artifacts", "JLLWrappers", "Libdl", "TOML"]
-git-tree-sha1 = "ff4a0abf98be36d9fa15ca7e968df562a210ab4b"
+deps = ["Artifacts", "JLLWrappers", "Libdl"]
+git-tree-sha1 = "901cc2d895842b2ddef81715cb70fffc3b5028ae"
 uuid = "4ee394cb-3365-5eb0-8335-949819d2adfc"
-version = "13.3.0+1"
+version = "13.3.1+0"
 
 [[deps.CUDA_Runtime_Discovery]]
 deps = ["Libdl"]
@@ -338,7 +338,7 @@ weakdeps = ["Dates", "LinearAlgebra"]
 [[deps.CompilerSupportLibraries_jll]]
 deps = ["Artifacts", "Libdl"]
 uuid = "e66e0078-7015-5450-92f7-15fbd957f2ae"
-version = "1.3.0+1"
+version = "1.3.1+2"
 
 [[deps.CompositionsBase]]
 git-tree-sha1 = "802bb88cd69dfd1509f6670416bd4434015693ad"
@@ -540,10 +540,16 @@ uuid = "076d061b-32b6-4027-95e0-9a2c6f6d7e74"
 version = "0.2.0"
 
 [[deps.HighOrderMRI]]
-deps = ["AbstractNFFTs", "Adapt", "CUDA", "DSP", "FFTW", "Functors", "ImageQualityIndexes", "ImageTransformations", "Interpolations", "LinearAlgebra", "LinearOperatorCollection", "LinearOperators", "MRIGeometry", "MRIReco", "NFFT", "NFFTTools", "Pkg", "ProgressMeter", "PyCall", "PyPlot", "Random", "Reexport", "RegularizedLeastSquares", "Statistics"]
+deps = ["AbstractNFFTs", "Adapt", "CUDA", "DSP", "FFTW", "Functors", "ImageQualityIndexes", "ImageTransformations", "Interpolations", "Libdl", "LinearAlgebra", "LinearOperatorCollection", "LinearOperators", "MRIGeometry", "MRIReco", "NFFT", "NFFTTools", "Pkg", "ProgressMeter", "PyCall", "PyPlot", "Random", "Reexport", "RegularizedLeastSquares", "Statistics"]
 path = "."
 uuid = "065cb43a-79ab-4c63-92af-604ac7366864"
-version = "0.1.0"
+version = "0.1.3"
+
+    [deps.HighOrderMRI.extensions]
+    HighOrderMRINonuniformFFTsExt = "NonuniformFFTs"
+
+    [deps.HighOrderMRI.weakdeps]
+    NonuniformFFTs = "cd96f58b-6017-4a02-bb9e-f4d81626177f"
 
 [[deps.HostCPUFeatures]]
 deps = ["BitTwiddlingConvenienceFunctions", "IfElse", "Libdl", "Preferences", "Static"]
@@ -1061,7 +1067,7 @@ version = "0.8.7+0"
 [[deps.OpenSSL_jll]]
 deps = ["Artifacts", "Libdl"]
 uuid = "458c3c95-2e84-50aa-8efc-19380b2a3a95"
-version = "3.5.4+0"
+version = "3.5.6+0"
 
 [[deps.OpenSpecFun_jll]]
 deps = ["Artifacts", "CompilerSupportLibraries_jll", "JLLWrappers", "Libdl"]

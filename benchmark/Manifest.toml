@@ -583,7 +583,7 @@ version = "0.2.0"
 deps = ["AbstractNFFTs", "Adapt", "CUDA", "DSP", "FFTW", "Functors", "ImageQualityIndexes", "ImageTransformations", "Interpolations", "Libdl", "LinearAlgebra", "LinearOperatorCollection", "LinearOperators", "MRIGeometry", "MRIReco", "NFFT", "NFFTTools", "Pkg", "ProgressMeter", "PyCall", "PyPlot", "Random", "Reexport", "RegularizedLeastSquares", "Statistics"]
 path = ".."
 uuid = "065cb43a-79ab-4c63-92af-604ac7366864"
-version = "0.1.2"
+version = "0.1.3"
 
     [deps.HighOrderMRI.extensions]
     HighOrderMRINonuniformFFTsExt = "NonuniformFFTs"
