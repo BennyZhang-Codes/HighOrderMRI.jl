@@ -1,56 +1,45 @@
 <script setup>
-import { computed } from 'vue'
-import { useData, withBase } from 'vitepress'
-
-const { isDark } = useData()
-const sharedBasisFigure = computed(() => withBase(
-  `/figures/adaptive-shared-basis/Fig1_adaptive_shared_basis${isDark.value ? '_dark' : ''}.svg`
-))
+import IncrementalSharedFigure from '../.vitepress/theme/IncrementalSharedFigure.vue'
 </script>
 
 # Incremental Shared {#shared-low-rank}
 
-Incremental Shared (`method=:incremental_shared`, the default) reduces
-repeated encoding cost with two
-successive approximations: local randomized SVD (rSVD), then incremental
-sharing of the retained spatial factors. An optional final recompression
-introduces a third approximation stage. The image and coil maps are not
-low-rank approximated. The supplied Fourier trajectory is retained, while
-the numerical NFFT approximation has its own error.
+Incremental Shared (`method=:incremental_shared`, the default) first
+approximates the residual modulation of each readout by randomized SVD
+(rSVD). It then combines the retained spatial factors into a shared basis.
+An optional final recompression introduces a third approximation. The
+operator uses the original image, coil maps and Fourier trajectory. The
+NFFT introduces a separate interpolation error.
 
-Symbols follow [Symbols and notation](/theory/symbols). For optional global
-recompression, this page distinguishes the accumulated rank $R_0$ and factors
-$S^{(0)},\widehat q^{(0)}$ from the final rank $R$ and factors
-$S,\widehat q$. With recompression disabled, these are the same. Each dynamic
-is an encoding profile of the same unknown image, not a separately
-reconstructed frame.
+Following [Symbols and notation](/theory/symbols), we write $R_0$ and
+$S^{(0)},\widehat q^{(0)}$ for the rank and factors before recompression
+and $R$ and $S,\widehat q$ for their final values. Without recompression,
+these values are unchanged. All readouts encode the same unknown image.
 
-Readouts use index $i$, with $N_t$ samples each and $N_{\mathrm{ro}}$ readouts (`nSam`, `nDyn` in Julia).
-The distinct [Direct Shared (Global strategy)](/theory/joint-adaptive-low-rank) path
-constructs a common snapshot space directly and selects its final rank using
-global residual checks. Both approximate the same pure residual phase matrix;
-they share the downstream forward, adjoint and weighted normal representation.
+There are $N_t$ samples per readout and $N_{\mathrm{ro}}$ readouts
+(`nSam` and `nDyn` in Julia). [Direct Shared](/guide/direct-shared)
+constructs shared factors without a local rSVD. All shared methods
+approximate the same residual matrix $H\approx QS^H$ and use the same
+forward, adjoint and weighted normal formulas. Here $Q=\widehat q$ denotes
+the stacked temporal factor before [phase folding](#final-residual-representation).
 
 ## Method overview
 
-<a :href="sharedBasisFigure">
-  <img :src="sharedBasisFigure" alt="Signal model, shared-basis reconstruction, and sequential adaptive spatial compression across readouts i" />
-</a>
+<IncrementalSharedFigure />
 
 **Figure 1. Incremental Shared reconstruction.**
-(a) The signal model separates zeroth-order phase, Fourier encoding, and
-residual field modulation. (b) Local rSVD factors are combined into a shared
-spatial basis and readout-specific temporal factors. (c) Readouts $i$ are
+(a) Local rSVD factors are combined into a shared spatial basis and
+readout-specific temporal factors. (b) Readouts $i$ are
 processed sequentially; residual spatial modes extend the basis, and earlier
 coefficient blocks are zero-padded. Here
 $\widetilde V_i=V_{i,L}\Sigma_{i,L}$, the local rank $L$ is fixed, and the shared
 rank $R$ adapts and may exceed $L$.
 
 The figure shows the default shared rSVD construction with
-`global_basis_tol=nothing`, so $R=R_0$. The tolerance $\tau$ controls relative
+`global_basis_tol=nothing` and `global_basis_rank=nothing`, so $R=R_0$. The tolerance $\tau$ controls relative
 spatial-factor error, not image error. Without sample batching, the indicated
 NUFFT counts apply per coil to one forward or adjoint application; they are
-not runtime speedup factors. <a :href="sharedBasisFigure">Open the full-size SVG</a>.
+not runtime speedup factors.
 
 This schematic omits [optional final recompression](#optional-final-global-recompression).
 The stored temporal factors also include normalization and the NFFT centre
@@ -79,9 +68,9 @@ It cannot recover components discarded earlier.
 
 ## Relation to previous methods
 
-Separable temporal-spatial representations of higher-order MRI encoding have previously been obtained using singular-vector separation, and related decompositions are used in expanded-model reconstruction such as MaxGIRF. [[2]](/references#ref-2 "Wilm BJ, Barmet C, Pruessmann KP. Fast higher-order MR image reconstruction using singular-vector separation. IEEE Trans Med Imaging. 2012;31:1396-1403.") [[3]](/references#ref-3 "Lee NG, Ramasawmy R, Lim Y, Campbell-Washburn AE, Nayak KS. MaxGIRF: Image reconstruction incorporating concomitant field and gradient impulse response function effects. Magn Reson Med. 2022;88:691-710.") The randomized range-finding step used here follows standard rSVD methods. [[4]](/references#ref-4 "Halko N, Martinsson PG, Tropp JA. Finding structure with randomness: Probabilistic algorithms for constructing approximate matrix decompositions. SIAM Rev. 2011;53:217-288.")
+Separable temporal-spatial representations of higher-order MRI encoding have previously been obtained using singular-vector separation, and related decompositions are used in expanded-model reconstruction such as MaxGIRF. [[2]](/references#ref-2) [[3]](/references#ref-3) The randomized range-finding step used here follows standard rSVD methods. [[4]](/references#ref-4)
 
-HighOrderMRI combines matrix-free per-dynamic factorization with an incrementally constructed shared spatial basis and a global-trajectory NFFT representation. The resulting shared basis is not an exact post-hoc global SVD of all dynamic-specific matrices. Consequently, the Eckart-Young optimality result for a truncated SVD of a fixed matrix does not apply directly to the completed incremental representation. [[5]](/references#ref-5 "Eckart C, Young G. The approximation of one matrix by another of lower rank. Psychometrika. 1936;1:211-218.")
+HighOrderMRI combines matrix-free per-dynamic factorization with an incrementally constructed shared spatial basis and a global-trajectory NFFT representation. The resulting shared basis is not an exact post-hoc global SVD of all dynamic-specific matrices. Consequently, the Eckart-Young optimality result for a truncated SVD of a fixed matrix does not apply directly to the completed incremental representation. [[5]](/references#ref-5)
 
 Related inverse problems include hybrid regularization with static
 off-resonance correction [[18]](/references#ref-18) and Cartesian MaxGIRF
@@ -94,35 +83,31 @@ online sharing, matrix-free phase products and reuse of the completed common
 basis over the full Fourier trajectory. SVD, randomized range finding and
 subspace projection are established tools. Related group-patch joint compression
 also exploits MRI encoding redundancy, including B0 and RF modulations, with a
-different construction and grouping objective. [[20]](/references#ref-20 "Tian R, Scheffler K. Group-Patch Joint Compression. Magn Reson Med. 2026.")
+different construction and grouping objective. [[20]](/references#ref-20)
 Claims about reduced memory, construction cost or reconstruction time require
 measurements at matched accuracy; these properties do not follow from an
 optimal-rank theorem for the incremental algorithm.
 
 A direct global SVD/rSVD remains a useful approximation-quality reference when memory permits because all dynamics can be considered jointly. The incremental method instead targets memory-bounded construction and scalable execution. These alternatives are distinguished explicitly in [Scientific validation strategy](/guide/validation).
 
-Shared subspace and hierarchical POD constructions also have established mathematical foundations, including HAPOD. [[23]](/references#ref-23 "Himpe C, Leibner T, Rave S. Hierarchical approximate proper orthogonal decomposition. SIAM J Sci Comput. 2018;40:A3267-A3292.")
+Shared subspace and hierarchical POD constructions also have established mathematical foundations, including HAPOD. [[23]](/references#ref-23)
 HAPOD's tree construction and tolerance allocation differ from this streaming
 merge; its error theorem is not a certificate for the present implementation.
 
-For local fixed-precision approximation, Yu et al. give QB energy identities with orthogonality and finite-precision requirements. [[21]](/references#ref-21 "Yu W, Gu Y, Li Y. Efficient randomized algorithms for the fixed-precision low-rank matrix approximation. SIAM J Matrix Anal Appl. 2018;39:1339-1359.") Demmel et al. describe TSQR, a stable alternative to forming a tall matrix's Gram before SVD. [[22]](/references#ref-22 "Demmel J, Grigori L, Hoemmen M, Langou J. Communication-optimal parallel and sequential QR and LU factorizations. SIAM J Sci Comput. 2012;34:A206-A239.") These are numerical references, not additional constructor backends.
+For local fixed-precision approximation, Yu et al. give QB energy identities with orthogonality and finite-precision requirements. [[21]](/references#ref-21) Demmel et al. describe TSQR, a stable alternative to forming a tall matrix's Gram before SVD. [[22]](/references#ref-22) These are numerical references, not additional constructor backends.
 
 ## Residual encoding matrix
 
-For dynamic $i$, define
+For readout $i$, the residual phase $\psi_{jiv}$ (cycles) determines
+the complex modulation $H_i\in\mathbb C^{N_t\times N_v}$.
 
 $$
-H_i(j,v)
-=
-\exp\!\left\{
-\mathrm{i}2\pi\left[
-t_{ji}\Delta f_{0,v}
-+\sum_{\ell\in\mathcal R}
-k_{\ell,ji}b_{\ell,v}
-+\phi_c(j,v,i)
-\right]\right\},
-\qquad
-H_i\in\mathbb C^{N_t\times N_v}.
+\begin{aligned}
+\psi_{jiv} &= t_{ji}\Delta f_{0,v}
++ \sum_{\ell\in\mathcal R} k_{\ell,ji}b_{\ell,v}
++ \phi_{\mathrm{con},i}(j,v), \\
+H_i(j,v) &= \exp(\mathrm{i}2\pi\psi_{jiv}).
+\end{aligned}
 $$
 
 All phase features are real. Time is in seconds, the off-resonance map is in
@@ -135,11 +120,12 @@ H=\begin{bmatrix}H_1\\ \vdots\\ H_{N_{\mathrm{ro}}}\end{bmatrix}
 N=N_tN_{\mathrm{ro}},\qquad \|H\|_F^2=NN_v.
 $$
 
-This pure phase matrix excludes coil sensitivities, data weights, NFFT centre
-correction and normalization. Its relative Frobenius error is the common
-phase-approximation target for both shared constructions.
+This matrix excludes coil sensitivities, data weights, zeroth-order phase,
+NFFT terms, centre correction and normalization. Its relative Frobenius error
+provides a common comparison across methods. Incremental sharing controls
+the error in retained local spatial factors at each update.
 
-The zeroth-order temporal phase and the first-order Fourier terms are excluded from $H_i$. In 3D, $\mathcal R$ begins with the second-order terms. In 2D, the $z$ first-order term remains in $\mathcal R$ because only the $x$ and $y$ first-order terms are represented by the 2D NFFT. The setup products do not require a full $H_i$. The chunked backend does
+In 3D, $\mathcal R$ begins with the second-order terms. In 2D, the $z$ first-order term remains in $\mathcal R$ because only the $x$ and $y$ first-order terms are represented by the 2D NFFT. The setup products do not require a full $H_i$. The chunked backend does
 materialize phase and encoding tiles; a chunk covering every masked voxel
 can materialize the complete matrix for that dynamic. Fused kernels accumulate
 the products directly. Matrix-free products still require sketch, factor,
@@ -150,8 +136,10 @@ and workspace storage.
 The optional term in the residual exponent is zero when `concomitant=nothing`. For supplied coefficients,
 
 $$
-\phi_c(j,v,i)=c_1(j,i)z_v^2+c_2(j,i)(x_v^2+y_v^2)
-+c_3(j,i)x_vz_v+c_4(j,i)y_vz_v.
+\begin{aligned}
+\phi_{\mathrm{con},i}(j,v) &= c_1(j,i)z_v^2+c_2(j,i)(x_v^2+y_v^2)\\
+&\quad + c_3(j,i)x_vz_v+c_4(j,i)y_vz_v.
+\end{aligned}
 $$
 
 The four basis columns and corresponding coefficient rows are appended before residual basis construction. This applies to the selected shared or per-readout representation; the nominal first-order NFFT trajectory is unchanged. `recon_terms` selects only the original spherical-harmonic rows, and `kspha` still has 9 or 16 rows at the public interface.
@@ -182,10 +170,13 @@ H_i\Omega_i,
 \qquad
 Q_i
 =
-\operatorname{orth}(Y_i).
+\operatorname{thinQ}(Y_i)
+\in\mathbb C^{N_t\times L_{\mathrm{sk}}}.
 $$
 
-The projected adjoint matrix is then
+Here $Q_i$ is the thin QR factor. Its columns span a space containing
+the sketch range, with an orthonormal completion if the sketch is rank
+deficient. The projected adjoint matrix is then
 
 $$
 B_i
@@ -323,7 +314,7 @@ H_{i,\mathrm{loc}}=U_{i,L}U_{i,L}^HH_i,\qquad
 U_{i,L}^H(H_i-H_{i,\mathrm{loc}})=0.
 $$
 
-Within the sampled range $Q_i$, the small SVD supplies the best rank-$L$
+Within the column space of $Q_i$, the small SVD supplies the best rank-$L$
 approximation. It need not equal the best rank-$L$ approximation to $H_i$.
 More explicitly, with $P_{Q_i}=Q_iQ_i^H$,
 
@@ -346,18 +337,18 @@ $$
 $$
 
 To see this, the rank-$L$ candidate $H_i\Omega_i\Omega_1^\dagger
-\mathcal V_1^H$ belongs to the sampled range. In SVD coordinates its error
+\mathcal V_1^H$ has columns in the sketch range. In SVD coordinates its error
 has squared norm equal to the right-hand side; the optimal small-SVD truncation
 within that range cannot do worse. This argument uses conjugate transposes
 and applies to complex matrices. Randomized estimates for the sketch term
 require their distribution and oversampling assumptions; a seed or fixed $L$
-is not an observed-error certificate. [[4]](/references#ref-4 "Halko N, Martinsson PG, Tropp JA. Finding structure with randomness. SIAM Rev. 2011;53:217-288.")
+is not an observed-error certificate. [[4]](/references#ref-4)
 
 The local identity $\|H_i-H_{i,\mathrm{loc}}\|_F^2
 =\|H_i\|_F^2-\|\widetilde V_i\|_F^2$ also assumes the stated
 orthogonality and exact products. Subtracting nearly equal energies is a
 poor numerical residual estimator for tight tolerances. Fixed-precision QB
-methods discuss these requirements explicitly. [[21]](/references#ref-21 "Yu W, Gu Y, Li Y. Efficient randomized algorithms for the fixed-precision low-rank matrix approximation. SIAM J Matrix Anal Appl. 2018;39:1339-1359.")
+methods discuss these requirements explicitly. [[21]](/references#ref-21)
 
 ## Independent per-readout representation
 
@@ -374,14 +365,15 @@ op = HighOrderLowRankOp(grid, kspha, times;
 ```
 
 For each readout and coil, let $\bar u_{i,l}$ include the temporal
-phase and normalization factors, and extend the masked spatial factor
+phase and normalization factors. Write $\mathbf c_c$ for the full-grid
+coil sensitivity vector, and extend the masked spatial factor
 $\widetilde v_{i,l}$ by zeros to the full image grid, denoted
 $\widetilde v_{i,l}^{\uparrow}$. The forward operation is
 
 $$
 A_{i,c}m \approx \sum_{l=1}^{L}
 \operatorname{diag}(\bar u_{i,l})\mathcal F_i
-\left(m\odot C_c\odot(\widetilde v_{i,l}^{\uparrow})^{*}\right).
+\left(m\odot\mathbf c_c\odot\overline{\widetilde v_{i,l}^{\uparrow}}\right).
 $$
 
 The same zeroth-order phase, centre correction, and normalization are folded
@@ -420,7 +412,7 @@ source operator owns a separate queue for forward and standalone adjoint
 evaluations on the primary GPU.
 
 Once the multi-GPU normal backend
-has been initialized, adjoints reuse its workers and queues, distributing
+has been initialized, full-grid CUDA adjoints reuse its workers and queues, distributing
 readouts and evaluating all coils for each readout together. Each spatial
 factor block is then transferred once across the worker group. This also
 parallelizes the solver's initial adjoint without changing its weights or
@@ -443,13 +435,14 @@ than the complete host/device memory footprint.
 ### Pipelined setup aggregation
 
 Voxel-distributed per-readout setup uses `per_readout_gather=:pipeline` by
-default. Each GPU has two pinned host buffers and a separate collector worker.
+default when gathering spatial blocks. Each GPU has two pinned host buffers and a separate collector worker.
 Downloads and host writes can overlap later rSVD phases. A CUDA event delays
 the next overwrite of the spatial factor until its download finishes; a host
 buffer is reused only after its final write completes. The queue is bounded
 to two outstanding readouts. `per_readout_gather=:synchronous` retains the
 blocking gather for comparisons. The independent factors and their precision
-are unchanged, and the full host factor bank is still required.
+are unchanged. Resident and streamed modes gather the full host bank.
+Regeneration gathers only the selected host-cache blocks, if any.
 
 Provide threads for compute workers, factor collectors, and a coordinator
 when using the pipeline. A smaller thread count can reduce overlap while
@@ -460,7 +453,8 @@ the queue remains bounded. See [runtime requirements](/guide/multi-gpu#runtime-r
 When the independent spatial bank exceeds host RAM, use
 `per_readout_storage=:regenerate` with `rsvd_distribution=:voxel`,
 `rsvd_backend=:kernel` and `rsvd_finalize=:gram`. This retains each readout's
-original unmodulated $Q_i$ and Gram rotation $Z_i^{\mathrm{svd}}$ and generates
+original unmodulated $Q_i$ and the first $L$ columns $Z_{i,L}^{\mathrm{svd}}$
+of the Gram rotation and generates
 
 $$
 \widetilde V_i = (H_i^H Q_i) Z_{i,L}^{\mathrm{svd}}
@@ -483,8 +477,7 @@ to overlap work, not a guarantee that generation cost disappears.
 zero). Whole factor blocks from a fixed, evenly spaced subset are materialized
 during setup; all GPU workers reuse the same bank. Fixed residency avoids
 evicting every cached readout during repeated sequential CG sweeps. The budget
-excludes Q/Z, field maps, workspaces and pinned staging. The budget applies only to resident spatial factor blocks, not to Q/Z,
-the phase model, generator workspaces, or GPU slots.
+excludes Q/Z, field maps, generator workspaces, pinned staging and GPU slots.
 The source operator and each normal worker own bounded GPU slots and a
 generator workspace; `close(op)` releases these workers/caches, which are
 recreated lazily if the operator is subsequently reused.
@@ -494,7 +487,7 @@ recreated lazily if the operator is subsequently reused.
 Both representations use the same local rSVD model. Changing
 `method` selects independent or shared factors.
 `shared_rank_max` and `shared_basis_tol` are unused for independent factors;
-`global_basis_tol` must be `nothing` for `method=:per_readout`. A zero shared tolerance still constructs a shared basis and does
+`global_basis_tol` and `global_basis_rank` must both be `nothing` for `method=:per_readout`. A zero shared tolerance still constructs a shared basis and does
 not select the independent representation. See the
 [storage reference](/reference/highorderlowrankop#per-readout-parameters).
 
@@ -505,7 +498,7 @@ This switch retains HighOrderMRI's local rSVD implementation. Supply
 physical coefficients or promise bitwise reproduction of the MATLAB
 reconstruction.
 
-## Incremental shared spatial basis
+## Updating the Incremental Shared basis {#incremental-shared-spatial-basis}
 
 Independent local factorizations would retain up to $N_{\mathrm{ro}}L$ spatial columns. HighOrderMRI instead constructs one orthonormal spatial basis sequentially across dynamics.
 
@@ -602,7 +595,7 @@ C_i^{\mathrm{new}}
 =
 S_{i,\mathrm{new}}^H\widetilde V_i,
 \qquad
-\bar C_i
+C_i^{\mathrm{ins}}
 =
 \begin{bmatrix}
 C_i^{\mathrm{old}}\\
@@ -610,12 +603,13 @@ C_i^{\mathrm{new}}
 \end{bmatrix}.
 $$
 
-At the time dynamic $i$ is inserted,
+At insertion, $R_i=R_{i-1}+r_i$ counts the columns of $S_i$ and
+$C_i^{\mathrm{ins}}\in\mathbb C^{R_i\times L}$ gives
 
 $$
 \widetilde V_i
 \approx
-S_i\bar C_i.
+S_i C_i^{\mathrm{ins}}.
 $$
 
 If the required accumulated rank would exceed `shared_rank_max`, setup terminates with an error rather than relaxing the requested rank bound.
@@ -634,7 +628,7 @@ S_{N_{\mathrm{ro}}}
 \mathbb C^{N_v\times R_0}
 $$
 
-be the completed shared basis, and let $\bar C_i\in\mathbb C^{R_0\times L}$ denote the stored coefficient block for dynamic $i$ after zero-padding to the accumulated rank $R_0$. The implementation satisfies the approximation
+be the completed shared basis, and let $\bar C_i\in\mathbb C^{R_0\times L}$ denote the stored coefficient block obtained by zero-padding $C_i^{\mathrm{ins}}$ to the accumulated rank $R_0$. The implementation satisfies the approximation
 
 $$
 \widetilde V_i
@@ -679,10 +673,12 @@ defaults are listed in the [LowRank reference](/reference/highorderlowrankop#opt
 ## Optional final global recompression
 
 The completed incremental representation is
-$\widehat q^{(0)}(S^{(0)})^H$, with $R_0$ columns. When
-`global_basis_tol=nothing`, retain it unchanged:
-$\widehat q=\widehat q^{(0)}$, $S=S^{(0)}$, and $R=R_0$.
-Otherwise, let $\epsilon_g$ be the nonnegative supplied tolerance and form
+$\widehat q^{(0)}(S^{(0)})^H$, with $R_0$ columns in each factor.
+Omitting both `global_basis_tol` and `global_basis_rank` retains
+$\widehat q=\widehat q^{(0)}$, $S=S^{(0)}$ and $R=R_0$. The
+[fixed-rank or weighted case](#fixed-rank-and-weighted-recompression)
+uses both factor Grams. With only `global_basis_tol` set to a nonnegative
+$\epsilon_g$, the implementation forms
 
 $$
 (\widehat q^{(0)})^H\widehat q^{(0)}
@@ -718,23 +714,24 @@ change is included here.
 ### Sampled construction and coefficient refitting
 
 `shared_fit_samples` replaces the saved local temporal coefficients with an
-all-time gappy fit to the completed spatial basis. If fitting voxels J are
+all-time gappy fit to the completed spatial basis. If $J$ fitting voxels are
 selected by $M_J$, the unscaled coefficients are
 
 $$
-\widehat q=HM_J^T\bigl((M_JS^{(0)})^\dagger\bigr)^H.
+\widehat q^{(0)}=HM_J^T\bigl((M_JS^{(0)})^\dagger\bigr)^H.
 $$
 
 The code forms the sampled pseudoinverse in ComplexF64 and evaluates all
 original time rows in chunks. Without `shared_readout_count`, every readout
 still contributes local factors to the basis. With that option, readouts
 are selected by farthest-point traversal of a sampled phase-geometry proxy:
-1024 spatial draws estimate feature covariance, and up to seven evenly
-spaced time samples represent each readout. The original readout indices
-determine their local rSVD seeds. Fitting voxels are a uniform subset without
-replacement, distinct from Direct Shared's pivoted-QR selection.
+1024 spatial draws with replacement estimate feature covariance. Seven
+evenly spaced sample positions are rounded to ADC indices and duplicates
+removed. Selected readouts are processed in acquisition order. The original readout indices
+determine their local rSVD seeds. Fitting voxels are sampled uniformly without
+replacement. The default Direct Shared Global policy uses pivoted QR.
 
-Refitting changes the approximation: $\widehat q_i$ need no longer lie in
+After refitting, the columns of $\widehat q_i^{(0)}$ need no longer lie in
 the range of the local $U_{i,L}$. The local-projection error identities
 [below](#two-stage-approximation-error) therefore describe the original
 construction, not this opt-in path. The [gappy-fit bound](/theory/joint-adaptive-low-rank#oversampled-coefficient-fitting)
@@ -744,35 +741,39 @@ full-H acceptance tolerance.
 
 ### Fixed-rank and weighted recompression
 
-`global_basis_rank`, `global_basis_weights`, or
-`global_basis_coil_weighting=true` select a separate compression path that
-accounts for the actual spatial Gram. For input factors $\widehat q_0,S_0$,
+`global_basis_rank` selects a fixed rank. Supplying `global_basis_weights`
+or `global_basis_coil_weighting=true` requires either `global_basis_rank`
+or `global_basis_tol`. These fixed-rank or weighted cases use a path that
+accounts for the actual spatial Gram. For input factors $\widehat q^{(0)},S^{(0)}$,
 let $D_t,D_v$ be nonnegative diagonal metric weights, with identity defaults:
 
 $$
-G_q=\widehat q_0^HD_t\widehat q_0,\qquad
-G_s=S_0^HD_vS_0,\qquad T=G_s^{1/2}.
+G_q=(\widehat q^{(0)})^HD_t\widehat q^{(0)},\qquad
+G_s=(S^{(0)})^HD_vS^{(0)},\qquad T=G_s^{1/2}.
 $$
 
 When $G_s$ is positive definite, take the leading eigenvectors $Z_R$ of
 $TG_qT$ and set
 
 $$
-\widehat q_R=\widehat q_0TZ_R,\qquad S_R=S_0T^{-1}Z_R.
+\widehat q=\widehat q^{(0)}TZ_R,\qquad S=S^{(0)}T^{-1}Z_R.
 $$
 
-In exact arithmetic, this gives the best rank-R approximation of the
-input representation in
-$\|D_t^{1/2}(\widehat q_0S_0^H-\widehat q_RS_R^H)D_v^{1/2}\|_F$.
-The squared error is the discarded eigenvalue sum. A fixed rank sets R
-directly; a tolerance limits the tail relative to the input's weighted
-energy. The implementation accumulates both Grams in ComplexF64 and rejects
-a numerically rank-deficient spatial metric. This is still a Gram method,
-with the associated conditioning limits.
+In exact arithmetic, $D_v^{1/2}S^{(0)}T^{-1}$ has orthonormal columns.
+Consequently this truncation minimizes
+$\|D_t^{1/2}(\widehat q^{(0)}(S^{(0)})^H-\widehat qS^H)D_v^{1/2}\|_F$
+over products of rank at most $R$. For descending eigenvalues $\nu_h$ of
+$TG_qT$, the squared weighted error is $\sum_{h>R}\nu_h$. A fixed rank
+sets $R$ directly. With a tolerance, the builder chooses the smallest
+positive $R$ satisfying $\sum_{h>R}\nu_h\leq\epsilon_g^2\sum_h\nu_h$.
+If the total weighted energy vanishes, this rule keeps one column and
+reports zero error. The implementation accumulates both Grams in ComplexF64,
+requires $\lambda_{\min}(G_s)>10^{-12}\lambda_{\max}(G_s)$ and rounds
+the two rotation maps to the factor precision before multiplication.
 
 `global_basis_weights` supplies $D_t$ as already squared sample weights;
 the coil option supplies $D_v(v,v)=\sum_c|C_{vc}|^2$. Each supplied diagonal
-is normalized to mean one, which leaves relative weighted errors unchanged.
+must be finite with positive total weight. It is normalized to mean one, which leaves relative weighted errors unchanged.
 These weights define compression only; the solver retains its own weights.
 None of these options is enabled by default.
 
@@ -783,19 +784,15 @@ None of these options is enabled by default.
 <a id="oversampled-coefficient-fitting"></a>
 <a id="rank-selection-and-final-audit"></a>
 
-This page derives Incremental Shared, the local-rSVD plus incremental-sharing
-path. [Direct Shared (Global strategy)](/theory/joint-adaptive-low-rank) instead
-constructs one common snapshot parent, fits all actual time rows and
-recompresses the completed coefficient matrix. Its global H target, conditional
-error bounds and empirical rank-selection policy are described separately.
-Direct Shared's Per-readout strategy uses sampled per-readout checks. Its
-construction and acceptance differ from Global. The retained anchors above
-preserve existing links; the corresponding derivations are now on the
-[joint theory page](/theory/joint-adaptive-low-rank#phase-geometry-and-representative-snapshots).
+[Direct Shared](/theory/joint-adaptive-low-rank) selects one snapshot prefix
+that passes every readout check or rotates the parent coefficients under the default Global
+policy. [Dual Region](/guide/direct-shared-global#dual-region-policy) and
+[Weighted CUR](/theory/weighted-cur) also check an ROI separately.
+The following operator formulas apply to all completed shared factors.
 
 ## Final residual representation
 
-For rSVD, first assemble the unscaled incremental sample-domain factor
+The default incremental path assembles the unscaled temporal factor
 
 $$
 \widehat q_i^{(0)}=U_{i,L}\bar C_i^H
@@ -804,26 +801,34 @@ $$
 H_i\approx\widehat q_i^{(0)}(S^{(0)})^H.
 $$
 
-Stack all dynamic blocks with samples varying fastest. Optional global
-recompression produces $\widehat q,S$ and final rank $R$ as defined above;
-without it, retain the incremental factors.
-
-The stored temporal matrix additionally folds in:
-
-1. the zeroth-order phase $d_{0,ji}=\exp(\mathrm{i}2\pi k_{0,ji})$;
-2. the parity-dependent NFFT centre correction $c_{\mathrm{ctr},ji}$;
-3. the symmetric normalization $1/\sqrt{N_v}$.
-
-Thus the actual stored rows are
+After any refitting and recompression, stack readouts with the ADC index
+varying fastest. Write $u=j+(i-1)N_t$. Every shared construction supplies
 
 $$
-q_i(j,:)=\frac{d_{0,ji}\,c_{\mathrm{ctr},ji}}{\sqrt{N_v}}
-\widehat q_i(j,:).
+H\approx QS^H,\qquad
+Q=\widehat q\in\mathbb C^{N\times R},\qquad S\in\mathbb C^{N_v\times R}.
 $$
 
-The first-order Fourier phase stays in the NFFT. Here $q,S$ and $R$ refer
-to the factors and rank after optional global recompression, keeping the
-forward/adjoint dimensions consistent in either configuration.
+Here $Q$ contains the final pure temporal rows. The subscripted $Q_i$ in
+the rSVD derivation denotes a local orthonormal range basis. The final
+$Q$ and $S$ need not have orthonormal columns. In particular, coil-weighted
+recompression uses a weighted spatial metric.
+
+Setup multiplies each temporal row once by the zeroth-order modulation
+$d_{0,ji}=\exp(\mathrm{i}2\pi k_{0,ji})$, the parity-dependent NFFT centre
+correction $c_{\mathrm{ctr},ji}$ and the mask normalization. The stored
+`op.q` is $q$ with rows
+
+$$
+q(u,:)=q_i(j,:)=\frac{d_{0,ji}\,c_{\mathrm{ctr},ji}}{\sqrt{N_v}}Q(u,:).
+$$
+
+For a check against pure $H$, multiply the corresponding row of
+`op.q` by $\sqrt{N_v}\,\overline{d_{0,ji}c_{\mathrm{ctr},ji}}$ before
+combining it with the conjugated row of `op.basis`. Use the active
+[phase conventions](/theory/encoding-model), including any disabled
+zeroth-order or centre correction. The first-order Fourier phase on
+the active axes stays in the NFFT.
 
 ## Forward and adjoint operators
 
@@ -831,7 +836,7 @@ Let $\mathcal F$ denote the global NFFT containing the first-order trajectories
 of all dynamics, $s_r$ column $r$ of the shared basis on the mask, and $q_r$
 column $r$ of the stored sample-domain coefficient matrix. In the operator
 formulas below, $s_r^{\uparrow}$ extends $s_r$ by zeros to the full image grid;
-$m$ and the coil vector $C_c$ also use that full grid. For receive coil $c$,
+$m$ and the coil vector $\mathbf c_c$ also use that full grid. For receive coil $c$,
 
 $$
 A_c m
@@ -839,7 +844,7 @@ A_c m
 \sum_{r=1}^{R}
 \operatorname{diag}(q_r)
 \mathcal F
-\left(m\odot C_c\odot(s_r^{\uparrow})^*\right).
+\left(m\odot\mathbf c_c\odot\overline{s_r^{\uparrow}}\right).
 $$
 
 The complex conjugation of $s_r$ follows from $H_i\approx\widehat q_iS^H$.
@@ -852,9 +857,9 @@ A^Hy
 \sum_{r=1}^{R}
 s_r^{\uparrow}\odot
 \sum_{c=1}^{N_c}
-C_c^*\odot
+\overline{\mathbf c_c}\odot
 \mathcal F^H
-\left(q_r^*\odot y_c\right).
+\left(\overline{q_r}\odot y_c\right).
 $$
 
 These expressions agree with the implemented conjugation pattern: the forward operator multiplies the image by the coil sensitivity and the conjugated shared-basis vector before the NFFT, whereas the adjoint applies the conjugated temporal coefficient, the NFFT adjoint, the conjugated coil sensitivity, and the non-conjugated shared-basis vector.
@@ -892,8 +897,8 @@ receive coils and sums their complete normal images. These decompositions
 preserve the chosen low-rank representation rather than adding a new truncation.
 
 For rank batch size $B$, a forward or adjoint traverses
-$\lceil N_tN_{\mathrm{ro}}/B\rceil$ batches. Its aggregate transform count is then
-$RN_c\lceil N_tN_{\mathrm{ro}}/B\rceil$, with fewer samples in each transform. A normal application executes both
+$\lceil N/B\rceil$ batches. Its aggregate transform count is then
+$RN_c\lceil N/B\rceil$, with fewer samples in each transform. A normal application executes both
 forward and adjoint passes. Sample batching does not remove sample rows or factor columns and does not bound
 complete factor, image-grid, host-master, or solver storage. See
 [rank execution and batching](/guide/multi-gpu#rank-distributed-shared-execution)
@@ -901,7 +906,8 @@ for constraints, the short-tail backend limitation, and resource management.
 
 ## Two-stage approximation error
 
-For the rSVD path, before optional global recompression and before temporal phase/normalization folding, the approximation is
+For the default incremental path without sampled refitting, the approximation
+before optional recompression and phase folding is
 
 $$
 H_i
@@ -943,7 +949,7 @@ $$
 \lVert\widetilde V_i-S^{(0)}\bar C_i\rVert_F.
 $$
 
-The first term is the local rSVD approximation error and the second term is the incremental shared-basis approximation error. `shared_basis_tol` controls only the second stage relative to the retained local energy $\eta_i$; it does not bound the local rSVD truncation error relative to the full matrix $H_i$.
+The first term is the local rSVD approximation error and the second term is the incremental shared-basis approximation error. `shared_basis_tol` controls only the second stage through a numerical tail estimate relative to the retained local energy $\eta_i$; it does not bound the local rSVD truncation error relative to the full matrix $H_i$.
 
 ### Orthogonal decomposition and a stacked bound
 
@@ -997,13 +1003,16 @@ $$
 \end{aligned}
 $$
 
-The second term is controlled relative to the already shared representation,
-not relative to $H$. Neither shared tolerance includes numerical NFFT
+The unweighted final tolerance targets the second term relative to the
+already shared representation. A weighted tolerance bounds the corresponding
+weighted tail, which can ignore entries with zero weight. A fixed rank alone
+sets no error threshold. Neither shared tolerance includes numerical NFFT
 interpolation, floating-point operator evaluation, physical input errors, or
 solver convergence. A phase-matrix Frobenius tolerance is not an image-error
 guarantee.
 
-The local residual remains orthogonal to the final representation: each
+Without sampled refitting, the local residual remains orthogonal to the
+final representation. Each
 recompressed readout still has sample-domain columns in the range of
 $U_{i,L}$. Write $E_{\mathrm{sh}}=H_{\mathrm{loc}}-H_{\mathrm{sh}}$ and
 $D_g=H_{\mathrm{sh}}-\widehat qS^H$. Then
@@ -1030,7 +1039,7 @@ truncation can mix these columns, so $\langle E_{\mathrm{sh}},D_g\rangle_F$
 need not vanish. Adding all three squared error percentages is therefore
 unjustified. The optional legacy global stage
 uses a coefficient Gram and subtractive tail accounting, unlike the blocked
-QR/SVD in Direct Shared (Global strategy). Its ideal spectral interpretation does
+QR/SVD in the default Direct Shared Global policy. Its ideal spectral interpretation does
 not remove the numerical limitations stated above.
 
 ## Guarantees, empirical choices and contribution
@@ -1044,11 +1053,11 @@ not remove the numerical limitations stated above.
 | A configured local rank or shared tolerance certifies total H error | Not established; evaluate the original H residual of the final factors. |
 | Lower memory or faster reconstruction | Implementation/workload properties requiring matched-accuracy measurements. |
 
-The method-specific design is weighted online spatial sharing without retaining
-all local spatial matrices, followed by a reusable common-trajectory execution.
-Its [joint alternative](/theory/joint-adaptive-low-rank#method-contribution-and-related-work)
-uses a different construction objective and error-selection policy. Neither
-path treats SVD, POD or randomized range finding as a new mathematical invention.
+Incremental Shared merges weighted spatial factors as each readout
+becomes available. It avoids storing all local spatial matrices at once.
+[Direct Shared](/theory/joint-adaptive-low-rank#method-contribution-and-related-work)
+builds the shared factors directly from sampled phase values. Both methods
+use the same Fourier trajectory and shared-basis operator after construction.
 
 ## From H error to encoding and reconstruction error
 
@@ -1128,7 +1137,8 @@ For the default rSVD construction:
 | `shared_basis_tol` | Incremental merge | Residual tolerance relative to retained local energy $\eta_i$. |
 | `shared_rank_max` | Incremental merge | Cap on accumulated rank $R_0$ before optional recompression. |
 | `shared_noadd_check` | Incremental merge | Optional guarded residual-energy check; default `false`. |
-| `global_basis_tol` | Final recompression | Additional error relative to the completed representation; default `nothing`. |
+| `global_basis_tol` | Final recompression | Additional error relative to the completed representation. Defaults to `nothing`. |
+| `global_basis_rank` | Final recompression | Fix $R$ in $1,\ldots,R_0$ as an alternative to `global_basis_tol`. |
 | `normal_distribution` | Execution | Select single, channel, rank, or independent-readout execution. |
 | `normal_sample_batch_size` | Rank execution | Bound sample batches, not total memory; default `12_000_000`. |
 

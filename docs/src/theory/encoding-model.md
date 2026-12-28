@@ -1,10 +1,19 @@
 # Expanded encoding model
 
-This page explains how physical field information becomes the forward encoding operator used in reconstruction. `HighOrderExplicitOp` evaluates the phase explicitly; `HighOrderLowRankOp` separates Fourier encoding from a low-rank residual. For the ordinary forward model (`kspha_dt=nothing`), they target the same equation under the coordinate and array conventions below. LowRank also introduces low-rank truncation and NFFT interpolation error.
+For standard forward encoding (`kspha_dt=nothing`), both operators model the
+same MR signal. `HighOrderExplicitOp` evaluates the full phase at each voxel
+and sample. `HighOrderLowRankOp` uses an NFFT for Fourier encoding and a
+low-rank approximation for the residual modulation. Both NFFT interpolation
+and rank truncation contribute to the approximation error.
 
-Read the [signal model](#signal-model) and [array layout](#array-layout) first to prepare inputs, then the [Fourier/residual split](#2d-and-3d-fourier-residual-separation) to understand the algorithm. A [complete CPU example](#minimal-cpu-example) connects the equation to the constructor. Detailed low-rank construction belongs in [Low-rank shared subspace](/theory/low-rank).
+To prepare inputs, see the [signal model](#signal-model), [array layout](#array-layout)
+and [complete CPU example](#minimal-cpu-example). The
+[Fourier/residual split](#2d-and-3d-fourier-residual-separation) determines
+which terms enter the [low-rank approximation](/theory/low-rank).
 
-Notation is defined centrally in [Symbols and notation](/theory/symbols). Phase sign, spatial coordinates, solid-harmonic normalization, vector ordering, and operator normalization are treated as part of the model definition and are held fixed when implementations are compared.
+See [Symbols and notation](/theory/symbols) for definitions. When comparing
+operators, use the same phase sign, spatial coordinates, solid-harmonic
+normalization, vector ordering and operator normalization.
 
 ## Signal model
 
@@ -21,9 +30,17 @@ m(\mathbf r)C_c(\mathbf r)
 \epsilon_{i,c}(t),
 $$
 
-Here all profiles encode the same unknown image $m(\mathbf r)$; $i$ does not introduce a separate reconstructed image frame. $\Phi_i(\mathbf r,t)$ denotes the accumulated encoding phase in cycles before multiplication by $2\pi$. This formulation follows the expanded-encoding treatment used for reconstruction in the presence of spatiotemporally varying higher-order fields. [[1]](/references#ref-1 "Wilm BJ, Barmet C, Pavan M, Pruessmann KP. Higher order reconstruction for MRI in the presence of spatiotemporal field perturbations. Magn Reson Med. 2011;65:1690-1701.")
+All profiles encode the same unknown image $m(\mathbf r)$ with fixed
+coil sensitivities. The model assumes that the object and maps remain
+registered across readouts. It has no separate term for motion, relaxation
+during the readout or shot-dependent image changes. The phase
+$\Phi_i(\mathbf r,t)$ is the accumulated encoding phase in cycles. This
+expanded signal model accounts for higher-order fields that vary in space
+and time. [[1]](/references#ref-1)
 
-For an instantaneous dynamic field coefficient $a_{\ell,i}(t)$, define the accumulated coefficient
+Take $t=0$ at the static phase reference of the unknown image. For an
+instantaneous dynamic field coefficient $a_{\ell,i}(t)$, define the
+accumulated coefficient relative to its integration origin $t_{\mathrm{ref}}$
 
 $$
 k_{\ell,i}(t)
@@ -32,21 +49,32 @@ k_{\ell,i}(t)
 a_{\ell,i}(\tau)\,\mathrm{d}\tau.
 $$
 
-If $a_{\ell,i}$ is expressed in Hz per basis unit, then $k_{\ell,i}$ is expressed in cycles per basis unit. HighOrderMRI therefore expects the time-integrated coefficients $k_{\ell,i}(t)$ in `kspha`; the encoding constructors do not integrate instantaneous fields or convert radians automatically. `times` contains the time used in the static off-resonance product (seconds for a field map in Hz). Choose consistent time references for that phase and the supplied accumulated coefficients.
+If $a_{\ell,i}$ is in Hz per basis unit, $k_{\ell,i}$ is in cycles per
+basis unit. Each column of `kspha` gives the integrated coefficients for one
+ADC sample. The field camera can sample at a different rate. For example,
+integrate the instantaneous coefficients on the field camera’s time grid
+and interpolate the accumulated coefficients to the ADC times. If the
+field record begins after $t_{\mathrm{ref}}$, include the phase accumulated
+before recording began.
 
-Readout $i$ contains $N_t$ samples; there are $N_{\mathrm{ro}}$ readouts (`nSam` and `nDyn` in Julia). The physical first-order vector $\mathbf k_i(t)$ contains x/y/z coefficients, and $\mathcal H=\{5,\ldots,nTerm\}$ contains the modeled higher-order rows. For NFFT factorization, active axes $\mathcal I$ are x/y when `grid.nZ == 1` and x/y/z otherwise; the residual row set is $\mathcal R=\{4\}\cup\mathcal H$ in 2D and $\mathcal R=\mathcal H$ in 3D. The z term is counted once.
+The operators use `times` directly to calculate the static off-resonance
+phase. Use seconds for a field map in Hz. See [ADC timing in EPI](/guide/field-preprocessing#adc-timing-in-epi)
+for the distinction between the phase reference and the start of the field record.
+
+Each of the $N_{\mathrm{ro}}$ readouts contains $N_t$ ADC samples
+(`nDyn` and `nSam`, respectively). The first-order vector $\mathbf k_i(t)$
+contains the $x$, $y$ and $z$ coefficients. The higher-order terms occupy
+rows $\mathcal H=\{5,\ldots,nTerm\}$.
 
 Separating the spatially uniform term, full first-order phase, static off-resonance, and higher-order terms gives
 
 $$
+\begin{aligned}
 \Phi_i(\mathbf r,t)
-=
-k_{0,i}(t)
-+t\,\Delta f_0(\mathbf r)
-+\mathbf k_i(t)^T\mathbf r
-+\sum_{\ell\in\mathcal H}
-k_{\ell,i}(t)b_\ell(\mathbf r)
+&= k_{0,i}(t) +t\,\Delta f_0(\mathbf r) +\mathbf k_i(t)^T\mathbf r \\
+&\quad +\sum_{\ell\in\mathcal H} k_{\ell,i}(t)b_\ell(\mathbf r)
 +\phi_{\mathrm{con},i}(\mathbf r,t).
+\end{aligned}
 $$
 
 Here $k_{0,i}(t)$ is the zeroth-order accumulated phase, $\Delta f_0(\mathbf r)$ is the static off-resonance map, $\mathbf k_i(t)$ contains the first-order spatial coefficients, and $b_\ell(\mathbf r)$ is a real solid-harmonic basis function. The residual set $\mathcal R$ depends on whether the reconstruction is two- or three-dimensional, as specified below.
@@ -57,7 +85,8 @@ $$
 \exp\!\left(+\mathrm{i}2\pi\Phi_i(\mathbf r,t)\right).
 $$
 
-Accordingly, all terms inside $\Phi_i$ must be expressed in cycles. Field-camera phase supplied in radians must be divided by $2\pi$ before entering this convention.
+Express each term in $\Phi_i$ in cycles. If the field camera reports phase
+in radians, divide by $2\pi$.
 
 ## Optional concomitant phase
 
@@ -68,39 +97,62 @@ $$
 +c_{3,i}(t)xz+c_{4,i}(t)yz.
 $$
 
-Supply coefficients in cycles/m², with coordinates in metres in the same frame and physical origin as the coefficients. Use `(4,nSam)` for `HighOrderExplicitOp` or a single-dynamic LowRank problem; use `(4,nSam,nDyn)` for dynamic LowRank. Their row order is exactly `z²`, `x²+y²`, `xz`, `yz`.
+The four rows correspond to `z²`, `x²+y²`, `xz` and `yz`, in that order.
+Use `(4,nSam)` for `HighOrderExplicitOp` or a single LowRank readout and
+`(4,nSam,nDyn)` for multiple LowRank readouts. Express coordinates in metres
+using the same axes and origin as the coefficients.
 
-With `concomitant=nothing`, $\phi_{\mathrm{con},i}=0$. Otherwise add this phase to $\Phi_i$ and to the residual exponent in $H_i$ below. The coefficients are already integrated at the supplied sample times: they are neither inferred from gradients nor multiplied by `times` again. Divide coefficients expressed in rad/m² by $2\pi$ before supplying them.
+Each column gives the accumulated coefficients for one ADC sample in
+cycles/m². Divide values in rad/m² by $2\pi$. The operator adds this phase
+to $\Phi_i$ and includes it in the residual matrix $H_i$ below. It neither
+derives the coefficients from gradients nor multiplies them by `times`.
+With `concomitant=nothing`, $\phi_{\mathrm{con},i}=0$.
 
-The original `kspha` retains its 9 or 16 spherical-harmonic rows. Concomitant coefficients are appended after `recon_terms` selection, so this string does not disable them. This augments the physical model, independently of choosing an explicit or low-rank representation. The explicit `kspha_dt` delay-estimation path ignores `concomitant` and keeps its existing derivative model.
+The operator appends these four rows **after** applying `recon_terms` to the
+9 or 16 rows of `kspha`. To omit them, set `concomitant=nothing`. The explicit
+`kspha_dt` delay-estimation path ignores `concomitant`.
+
+::: warning Check the field calibration before adding concomitant phase
+The spatial bases overlap. The $xz$ and $yz$ terms coincide with rows 8
+and 6 of `kspha`, and row 7 is $2z^2-(x^2+y^2)$. If a field-camera fit
+already includes the concomitant $xz$ contribution, adding that same
+contribution in row 3 of `concomitant` doubles its phase. Check which
+physical contributions the fit or GIRF prediction includes. Supply only
+the missing contribution, retaining any unrelated field on the same basis.
+:::
 
 ## Discrete dynamic formulation
 
-Let $t_{ji}$ denote sample $j$ in dynamic $i$, $m_v$ the magnetization at masked voxel $v$, and $C_{vc}$ the corresponding receive sensitivity. The discrete operator implemented in HighOrderMRI is
+Let $t_{ji}$ be the time of sample $j$ in readout $i$. At masked voxel
+$v$, the image value is $m_v$ and the receive sensitivity of coil $c$ is
+$C_{vc}$. Evaluating the continuous phase at these positions and times gives
 
 $$
-y_{jic}
-=
+\begin{aligned}
+\Phi_{jiv} &= \Phi_i(\mathbf r_v,t_{ji}) \\
+&= k_{0,ji} +t_{ji}\Delta f_{0,v}+\mathbf k_{ji}^T\mathbf r_v \\
+&\quad +\sum_{\ell\in\mathcal H} k_{\ell,ji} b_{\ell,v}
++\phi_{\mathrm{con},i}(\mathbf r_v,t_{ji}).
+\end{aligned}
+$$
+
+The measured sample is the predicted signal plus noise $\varepsilon_{jic}$.
+
+$$
+y_{jic} =
 \frac{1}{\sqrt{N_v}}
-\sum_{v=1}^{N_v}
-m_v C_{vc}
-\exp\!\left\{
-\mathrm{i}2\pi\left[
-k_{0,ji}
-+t_{ji}\Delta f_{0,v}
-+\mathbf k_{ji}^{T}\mathbf r_v
-+\sum_{\ell\in\mathcal H}
-k_{\ell,ji}b_{\ell,v}
-+\phi_{\mathrm{con},i}(\mathbf r_v,t_{ji})
-\right]
-\right\}
-+
-\varepsilon_{jic}.
+\sum_{v=1}^{N_v} m_v C_{vc}
+\exp(\mathrm{i}2\pi\Phi_{jiv}) + \varepsilon_{jic}.
 $$
 
-The factor $1/\sqrt{N_v}$ is a symmetric numerical normalization used by the forward and adjoint operators; it is not introduced as a spatial quadrature weight for the continuous signal integral. $N_v=\operatorname{count}(\mathtt{mask})$, while the public image vector has length `prod(grid.matrixSize)`. The forward ignores values outside the mask; the adjoint returns zeros there.
+Both the forward and adjoint operators use the numerical normalization
+$1/\sqrt{N_v}$, where $N_v= \operatorname{count}(\mathtt{mask})$. This
+factor does not represent a voxel volume. The public image vector has
+length `prod(grid.matrixSize)`. The forward operator ignores values
+outside the mask, and the adjoint returns zeros there.
 
-If $\varphi_{jiv}$ is the complete bracketed phase above, the adjoint is
+For each voxel in the mask, the adjoint reverses the phase sign,
+conjugates the coil sensitivities and sums over all coils and readouts.
 
 $$
 (A^H\mathbf y)_v
@@ -108,10 +160,10 @@ $$
 \frac{1}{\sqrt{N_v}}
 \sum_{i=1}^{N_{\mathrm{ro}}}\sum_{c=1}^{N_c}\sum_{j=1}^{N_t}
 \overline{C_{vc}}\,
-\exp(-\mathrm{i}2\pi\varphi_{jiv})\,y_{jic}.
+\exp(-\mathrm{i}2\pi\Phi_{jiv})\,y_{jic}.
 $$
 
-It conjugates both the encoding phase and receive sensitivity and sums all profiles into the same image. Applying this adjoint alone is a backprojection; iterative reconstruction solves the inverse problem.
+This backprojection gives an image. Recovering the object from the data generally requires solving an inverse problem.
 
 For one dynamic and the masked voxels, the explicit phase can be written as
 
@@ -123,6 +175,11 @@ phase = fieldmap_masked .* transpose(times) .+ bf * kspha
 where `times` is a vector for this single profile, `bf` has shape `(nVox,nTerm)`, and its first column is identically one. Thus, the spatially uniform dynamic term is included once through the first coefficient row of `kspha`. Optional concomitant basis columns and coefficient rows are appended before evaluating the same product.
 
 ## Matrix formulation
+
+Let $\mathcal I$ denote the active Fourier axes ($x,y$ in 2D and $x,y,z$
+in 3D). The residual rows are $\mathcal R=\{4\}\cup\mathcal H$ in 2D
+and $\mathcal R=\mathcal H$ in 3D. This counts the $z$ term once in
+either case.
 
 For dynamic $i$, define the zeroth-order temporal modulation
 
@@ -169,30 +226,38 @@ $$
 \mathbf y_{i,c}
 =
 \frac{1}{\sqrt{N_v}}
-E_i C_c\mathbf m
+E_i C_c\mathbf m_{\mathrm{mask}}
 +
 \boldsymbol\varepsilon_{i,c},
 $$
 
-with $C_c=\operatorname{diag}(C_{1c},\ldots,C_{N_vc})$.
+where $C_c=\operatorname{diag}(C_{1c},\ldots,C_{N_vc})$ and
+$\mathbf m_{\mathrm{mask}}$ contains the $N_v$ entries of the full-grid
+image `x = vec(image)` selected by `vec(mask)`.
 
 This factorization provides the common mathematical reference for the explicit and low-rank implementations.
 
 ## Explicit implementation
 
-`HighOrderExplicitOp` evaluates the complete phase model directly and therefore does not introduce a low-rank approximation.
+The [Explicit implementations](/guide/explicit#method-overview) evaluate
+the complete phase model directly, without a low-rank approximation.
 
 `implementation=:array` selects array-based evaluation on CPU or CUDA arrays. Sample-voxel phase blocks are evaluated explicitly, with `nBlock` controlling the temporary-memory/runtime trade-off.
 
 `implementation=:kernel` evaluates the same model with host-vector/direct kernels or resident cuBLAS backends. Legacy multi-GPU execution partitions masked voxels; resident backends partition samples. Blocked and cached representations retain the complete phase model, including supplied concomitant terms. Data placement and finite-precision reduction order change; the encoding equation does not.
 
-For a single profile, the operator represents $\mathbf y=A\mathbf m$. The reconstruction wrapper applies data weights and a CG-based solver; the encoding operator itself does not reconstruct an image. See [Reconstruction workflow](/guide/reconstruction) for solver use. Explicit implementations avoid low-rank truncation, while finite-precision phase evaluation and reduction remain numerical error sources.
+Stacking readouts within coils gives the full forward prediction $Ax$.
+The [reconstruction wrapper](/guide/reconstruction) applies the data
+weights and calls the selected solver. Explicit evaluation avoids
+low-rank truncation but still incurs floating-point error.
+
 
 ## Low-rank factorization
 
-`HighOrderLowRankOp` retains $D_{0,i}$ and the first-order Fourier encoding while approximating only the residual matrix $H_i$. This separation is related to singular-vector representations previously used to accelerate higher-order MRI reconstruction and to subsequent expanded-model reconstructions such as MaxGIRF. [[2]](/references#ref-2 "Wilm BJ, Barmet C, Pruessmann KP. Fast higher-order MR image reconstruction using singular-vector separation. IEEE Trans Med Imaging. 2012;31:1396-1403.") [[3]](/references#ref-3 "Lee NG, Ramasawmy R, Lim Y, Campbell-Washburn AE, Nayak KS. MaxGIRF: Image reconstruction incorporating concomitant field and gradient impulse response function effects. Magn Reson Med. 2022;88:691-710.")
+`HighOrderLowRankOp` retains $D_{0,i}$ and the first-order Fourier encoding while approximating only the residual matrix $H_i$. This separation is related to singular-vector representations previously used to accelerate higher-order MRI reconstruction and to subsequent expanded-model reconstructions such as MaxGIRF. [[2]](/references#ref-2) [[3]](/references#ref-3)
 
-For each dynamic,
+The default Incremental Shared method and the Per-readout method
+start from a local factorization for each training readout,
 
 $$
 H_i
@@ -200,7 +265,7 @@ H_i
 U_{i,L}\widetilde V_i^H,
 $$
 
-where the local factors are obtained using a matrix-free randomized SVD. The randomized range-finding step follows standard randomized matrix-decomposition methods. [[4]](/references#ref-4 "Halko N, Martinsson PG, Tropp JA. Finding structure with randomness: Probabilistic algorithms for constructing approximate matrix decompositions. SIAM Rev. 2011;53:217-288.")
+where the local factors are obtained using a matrix-free randomized SVD. The randomized range-finding step follows standard randomized matrix-decomposition methods. [[4]](/references#ref-4)
 
 With the default `method=:incremental_shared`, the retained spatial factors are compressed incrementally into a shared basis. Denote the completed incremental basis by $S^{(0)}\in\mathbb C^{N_v\times R_0}$ and the saved coefficient blocks by $\bar C_i\in\mathbb C^{R_0\times L}$:
 
@@ -222,20 +287,30 @@ H_i
 U_{i,L}\bar C_i^H.
 $$
 
-By default `global_basis_tol=nothing`, so the final $S,\widehat q_i$ are these incremental factors. A supplied nonnegative tolerance enables [optional final recompression](/theory/low-rank#optional-final-global-recompression) of the completed representation; this can reduce its rank and adds a separate approximation. It occurs before temporal phase folding.
+These equations describe the default incremental path. With
+`shared_fit_samples`, the builder [refits the temporal coefficients](/theory/low-rank#sampled-construction-and-coefficient-refitting)
+for all ADC samples on the trained basis. Either path allows
+[optional final recompression](/theory/low-rank#optional-final-global-recompression)
+before temporal phase folding. Choose a nonnegative `global_basis_tol` or
+a fixed `global_basis_rank` to enable it. By default both are `nothing` and
+the incremental factors are retained.
+
+[Direct Shared](/guide/direct-shared) builds a shared basis directly from
+residual phase samples. It bypasses this local rSVD and incremental merge.
+All shared methods use $H_i\approx\widehat q_i S^H$ for their final factors.
 
 The stored sample-domain coefficient matrix is
 
 $$
 q_i(j,r)=\frac{1}{\sqrt{N_v}}
-\exp(\mathrm{i}2\pi k_{0,ji})\,c_{\mathrm{ctr}}(j,i)\,\widehat q_i(j,r).
+\exp(\mathrm{i}2\pi k_{0,ji})\,c_{\mathrm{ctr},ji}\,\widehat q_i(j,r).
 $$
 
 Here $c_{\mathrm{ctr}}$ is the parity-dependent correction defined [below](#nfft-sign-and-centring); it is one when `nfft_center_correction=false`. The first-order Fourier phase remains in the NFFT. Forward multiplication uses $q_i$ and the conjugated spatial basis, while the adjoint uses their conjugates in reverse order.
 
-The shared basis is constructed incrementally across profiles. For an earlier profile, $\bar C_i$ generally differs from $(S^{(0)})^H\widetilde V_i$: earlier coefficient blocks are zero-padded when the basis grows, rather than reprojected. This statement refers to the incremental representation before optional final recompression.
+On the default incremental path, for an earlier profile, $\bar C_i$ generally differs from $(S^{(0)})^H\widetilde V_i$: earlier coefficient blocks are zero-padded when the basis grows, rather than reprojected. This statement refers to the incremental representation before optional final recompression.
 
-`method=:per_readout` instead retains each profile's local factors. It avoids incremental sharing and requires `global_basis_tol=nothing`; it is a storage/execution choice, distinct from enabling physical field terms. The complete derivation and parameter meanings are given in [Low-rank shared subspace](/theory/low-rank) and the [LowRank API](/reference/highorderlowrankop).
+`method=:per_readout` instead retains each profile's local factors. It approximates each readout separately and supports neither form of global recompression. The physical field terms are unchanged. The complete derivation and parameter meanings are given in [Low-rank shared subspace](/theory/low-rank) and the [LowRank API](/reference/highorderlowrankop).
 
 ## Solid-harmonic basis order
 
@@ -266,12 +341,19 @@ These are the unnormalized real polynomial basis functions implemented by `basis
 
 ## 2D and 3D Fourier-residual separation
 
-The Fourier/residual split depends on reconstruction dimensionality and follows the implemented operator:
+The grid dimension `nZ` determines which first-order terms enter the NFFT.
 
-- **3D (`nZ > 1`):** rows 2-4 ($x$, $y$, $z$) define the 3D NFFT trajectory; $\mathcal R=\{5,\ldots,nTerm\}$.
-- **2D (`nZ == 1`):** rows 2-3 ($x$, $y$) define the 2D NFFT trajectory; $\mathcal R=\{4,\ldots,nTerm\}$, so row 4 remains in the residual model. With the default centred `Grid(..., nZ=1, ...)`, the single $z$ coordinate is $z=0$, so $k_z(t)z=0$. A nonzero row-4 contribution requires a supplied nonzero `grid.z` slice coordinate and coefficients in the same frame. This residual contribution does not add a third NFFT axis.
+- **3D (`nZ > 1`)** uses rows 2–4 ($x$, $y$, $z$) for the NFFT trajectory,
+  leaving $\mathcal R=\{5,\ldots,nTerm\}$.
+- **2D (`nZ == 1`)** uses rows 2–3 ($x$, $y$) for the NFFT trajectory,
+  leaving $\mathcal R=\{4,\ldots,nTerm\}$. Row 4 contributes $k_z(t)z$
+  to the residual phase. This term vanishes on the default centred slice
+  ($z=0$). For an offset slice, express `grid.z` and the coefficients in
+  the same frame. The NFFT remains two-dimensional.
 
-The zeroth-order row is included in neither the NFFT trajectory nor $H_i$; it is applied once through $D_{0,i}$ or, in the low-rank implementation, through the equivalent temporal modulation incorporated into `q`.
+Both operators apply the zeroth-order phase once, through $D_{0,i}$ or
+the equivalent temporal modulation in `q`. This phase is separate from
+the Fourier trajectory and $H_i$.
 
 ## NFFT sign and centring
 
@@ -311,7 +393,12 @@ for each even active axis; no correction is required for odd axes. The total cen
 
 The explicit operators evaluate the supplied `grid.x`, `grid.y`, and `grid.z` coordinates directly. LowRank evaluates its residual basis at those coordinates, but constructs its Fourier nodes from `kspha`, the axis spacings, and `MatrixSize`. It does not infer an active-axis permutation, reversal, translation, or rotation from edited coordinate vectors.
 
-For the Fourier/residual equivalence above, use the default centred Cartesian coordinates on the active NFFT axes. A `Grid` coordinate change such as `exchange_xy`, `reverse_x`, or an added active-axis offset is not automatically carried through the LowRank Fourier encoding. Matching the intended transformed geometry requires an explicitly consistent coefficient/image/phase conversion; changing the coordinate vectors alone is insufficient. In a 2D problem, a nonzero `grid.z` remains in the residual model as described above.
+For the Fourier/residual equivalence above, use the default centred Cartesian
+coordinates on the active NFFT axes. A `Grid` change such as `exchange_xy`,
+`reverse_x` or an in-plane offset does not update the LowRank Fourier encoding.
+See [Coordinate systems and encoding phase](/theory/coordinate-systems) for
+the rotation, the phase from translation and a check on an oblique slice.
+In 2D, a nonzero `grid.z` remains in the residual model as described above.
 
 ## Array layout
 
@@ -325,7 +412,11 @@ For the Fourier/residual equivalence above, use the default centred Cartesian co
 | `mask` | `(nX,nY[,nZ])` | same |
 | logical output | `(nSam,nCha)` | `(nSam,nDyn,nCha)` |
 
-The single-profile LowRank overload also accepts `(nTerm,nSam)` and `(nSam,)`, adding a length-one profile dimension internally. This does not change the coil ordering.
+The single-profile LowRank overload also accepts `(nTerm,nSam)` and
+`(nSam,)`, adding a length-one profile dimension internally. This does
+not change the coil ordering. Supply a separate `k_nominal` as
+`(3,nSam,nDyn)` for LowRank, including `(3,nSam,1)` for this overload.
+Explicit takes `(3,nSam)`.
 
 Julia column-major vectorization makes samples the fastest-changing index, followed by profiles and then channels. Thus the one-based vector index for $y_{jic}$ is
 

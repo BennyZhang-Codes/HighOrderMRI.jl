@@ -17,8 +17,9 @@ op = HighOrderLowRankOp(grid, kspha, times;
 )
 ```
 
-`shared_basis_tol` is applied to sampled random-voxel residual phase errors
-for each readout. Selection uses 90% of this tolerance before a separate
+`shared_basis_tol` applies to the RMS complex modulation error on
+sampled ADC rows and random voxels in each readout. The mask must
+contain at least four voxels. Selection uses 90% of this tolerance before a separate
 post-selection audit at the requested tolerance. The algorithm may increase the fitting sample count
 within its existing two-level search, but does not use the Global strategy's
 parent/snapshot expansion policy. Rank/sample exhaustion or audit failure
@@ -27,7 +28,8 @@ throws and fills `joint_basis_report` rather than returning accepted factors.
 High-B0-region diagnostics are reported separately. `joint_roi_tol=nothing`
 (the original default) leaves the ROI gate disabled, so a random-voxel pass
 can still produce a high-B0 warning. Set an explicit positive `joint_roi_tol`
-when that sampled ROI must also meet a threshold. Neither check certifies the
+to enforce the same 90% selection margin and a final check at the full
+ROI tolerance. Neither check certifies the
 entire phase matrix or reconstruction image error.
 
 Validation and audit voxels are drawn outside the fitting pool, but can

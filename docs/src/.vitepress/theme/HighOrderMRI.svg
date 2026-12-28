@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="HighOrderMRI.jl" stroke-linejoin="round" stroke-linecap="round">
+  <path fill="none" stroke="#5C6875" stroke-width="6.6" d="M19 48A23.4 23.4 0 1 1 45 48"/>
+  <path fill="#B54062" fill-rule="evenodd" d="M27 45H37L43 58H21Z"/>
+  <path fill="none" stroke="#B54062" stroke-width="4.1" d="M21.5 29C25.5 29 24.5 21.8 28 21.8C31.5 21.8 32.5 36.2 36 36.2C39.5 36.2 38.5 29 42.5 29"/>
+  <path fill="none" stroke="#5C6875" stroke-width="4.7" d="M21.5 18V39M42.5 18V39"/>
+</svg>

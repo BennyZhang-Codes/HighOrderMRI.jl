@@ -158,16 +158,14 @@ struct PageSpec
     path::String
     phrase::String
     source_link::Bool
-    svg::Bool
 end
-PageSpec(path; phrase="", source_link=false, svg=false) = PageSpec(path, phrase, source_link, svg)
+PageSpec(path; phrase="", source_link=false) = PageSpec(path, phrase, source_link)
 
 const LIVE_PAGES = (
     PageSpec("dev/"; phrase="The common signal model is:"),
     PageSpec("dev/theory/symbols"; phrase="Reconstruction mask"),
     PageSpec("dev/reference/highorderlowrankop"; source_link=true),
-    PageSpec("dev/figures/adaptive-shared-basis/Fig1_adaptive_shared_basis.svg"; svg=true),
-    PageSpec("dev/figures/adaptive-shared-basis/Fig1_adaptive_shared_basis_dark.svg"; svg=true),
+    PageSpec("dev/theory/low-rank"; phrase="Method overview"),
 )
 
 function origin(url)
@@ -236,10 +234,6 @@ function check_response(page, response, root, code_sha)
     check(response.status == 200, "HTTP $(response.status)")
     check(origin(response.url) == origin(root), "response leaves the site origin")
     mime = lowercase(strip(first(split(response.content_type, ';'))))
-    if page.svg
-        check(mime == "image/svg+xml", "HTTP 200 but expected an SVG content type")
-        return nothing
-    end
     check(mime in ("text/html", "application/xhtml+xml"), "HTTP 200 but expected an HTML content type")
     text = String(copy(response.body))
     check(isvalid(text), "HTML is not valid UTF-8")
@@ -247,6 +241,10 @@ function check_response(page, response, root, code_sha)
     check(html.has_html, "HTTP 200 but response is not an HTML document")
     visible = join(split(join(html.text, " ")), " ")
     isempty(page.phrase) || check(occursin(page.phrase, visible), "HTTP 200 but expected page text is missing")
+    # Earlier releases load the diagram from their own public assets.
+    if page.path == "dev/theory/low-rank"
+        check(get(html.ids, "incremental-shared-workflow", 0) == 1, "Expected one inline Incremental Shared diagram")
+    end
     if page.source_link
         check(any(html.links) do link
             uri = URIs.URI(link)
@@ -265,7 +263,7 @@ function verify_site(root, code_sha; attempts=12, interval=10.0, max_wait=120.0,
     for attempt in 1:attempts
         failures = String[]
         for original in LIVE_PAGES
-            page = PageSpec(replace(original.path, "dev/" => prefix * "/"; count=1), original.phrase, original.source_link, original.svg)
+            page = PageSpec(replace(original.path, "dev/" => prefix * "/"; count=1), original.phrase, original.source_link)
             remaining = deadline - clock()
             if remaining <= 0
                 push!(failures, "$(page.path): verification deadline reached")
@@ -273,7 +271,7 @@ function verify_site(root, code_sha; attempts=12, interval=10.0, max_wait=120.0,
             end
             url = string(URIs.resolvereference(root, page.path)) * "?pages_check=" * string(uuid4())
             try
-                response = fetch(url, page.svg ? "HEAD" : "GET", min(10, remaining))
+                response = fetch(url, "GET", min(10, remaining))
                 check_response(page, response, root, code_sha)
             catch error
                 error isa CheckError || rethrow()
@@ -281,7 +279,7 @@ function verify_site(root, code_sha; attempts=12, interval=10.0, max_wait=120.0,
             end
         end
         if isempty(failures)
-            emit("Verified 3 $prefix pages and 2 Fig.1 SVGs for code $code_sha.")
+            emit("Verified $(length(LIVE_PAGES)) $prefix pages for code $code_sha.")
             return true
         end
         foreach(failure -> emit("Attempt $attempt/$attempts: $failure"), failures)

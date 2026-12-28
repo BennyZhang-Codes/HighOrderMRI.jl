@@ -20,7 +20,10 @@ metadata.h4  # xy, with instantaneous field units T/m²
 
 These polynomials are unnormalized real **solid** harmonics in Cartesian
 coordinates. `basisfunc_spha` supports 36 terms; the MRI constructors accept
-9 or 16 coefficient rows. The display metadata cover the first 16. See the
+9 or 16 coefficient rows. The display metadata cover the first 16.
+The labels start at `h0`, so `h4` corresponds to row 5 of `kspha`.
+Convert instantaneous fields to [integrated phase coefficients](/guide/field-preprocessing)
+before encoding. See the
 [basis ordering](/theory/encoding-model#solid-harmonic-basis-order),
 [coordinate contract](/theory/encoding-model#coordinate-scope), and
 [symbol definitions](/theory/symbols) before supplying measured coefficients.

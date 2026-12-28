@@ -1,8 +1,8 @@
 # Incremental Shared LowRank
 
-Incremental Shared first builds local per-readout rSVD factors, then merges
-and compresses their spatial directions into a common basis. This is the
-existing default LowRank method, previously labelled Shared low-rank.
+Incremental Shared is the default LowRank method. It builds local rSVD
+factors and [merges their spatial directions into one basis](/theory/low-rank#method-overview),
+readout by readout. The following example uses `Float32` inputs.
 
 ```julia
 op = HighOrderLowRankOp(grid, kspha, times;
@@ -13,51 +13,66 @@ op = HighOrderLowRankOp(grid, kspha, times;
 )
 ```
 
-`L_rank` is a local retained rank, not the completed shared rank.
-`shared_basis_tol` controls incremental compression of retained local factors;
-it is not an original full-phase or reconstructed-image error bound. Earlier
-coefficient blocks are zero-padded when the basis grows; the default path does
-not refit them onto the completed basis. See the
-[derivation](/theory/low-rank).
+Each readout retains eight local modes in this example. The sketch size must satisfy
+`L_rank + rsvd_oversample <= min(size(times, 1), count(mask))`.
+At each merge, the 1% tolerance targets the estimated relative Frobenius residual
+of the retained spatial factor $V_{i,L}\Sigma_{i,L}$. Reducing
+`shared_basis_tol` cannot recover modes discarded by the local rSVD.
+
+When the basis grows, earlier coefficient blocks receive zero padding.
+Readout order can therefore affect `size(op.basis, 2)`, the final shared rank.
+If the merge needs more than `shared_rank_max` columns, construction fails.
+See the [error derivation](/theory/low-rank#two-stage-approximation-error).
 
 ## Optional sampled construction and refitting
 
+For a CUDA problem with at least 64 readouts, the following settings train
+the basis on 64 representative readouts and fit temporal coefficients for
+every ADC. The fit needs at least as many distinct masked voxels as the
+shared rank before recompression. The sampled basis must have full column
+rank at the precision of the fit.
+
 ```julia
+report = Ref{Any}()
 op = HighOrderLowRankOp(grid, kspha, times;
     method=:incremental_shared,
     fieldmap, csm, mask, arrayType=CuArray, gpus=[0,1],
     rsvd_distribution=:voxel, rsvd_backend=:kernel, rsvd_finalize=:gram,
     shared_readout_count=64, shared_fit_samples=512,
-    shared_basis_report=Ref{Any}(),
+    shared_basis_report=report,
 )
+@show report[].selected_readouts report[].fit_condition
+@show report[].phase_check.relative_error report[].phase_check.spatial_training_disjoint
 ```
 
-These experiment budgets are not general accuracy recommendations. The basis
-is trained using representative readouts; coefficients are fitted for every
-original time sample. Defaults `shared_readout_count=nothing` and
-`shared_fit_samples=nothing` keep the original all-readout construction.
-The [refitting equations](/theory/low-rank#sampled-construction-and-coefficient-refitting)
-explain why this option has different error conditions from the original
-local-projection construction.
+Only `shared_fit_samples` enables [refitting](/theory/low-rank#sampled-construction-and-coefficient-refitting)
+and populates `shared_basis_report`. Omit `shared_readout_count` to train on
+all readouts. The sampled phase check is diagnostic. If the fit used every
+masked voxel, the check reuses those voxels and `spatial_training_disjoint`
+is `false`. The default path omits both options and keeps the original
+local temporal projections.
 
 ## Optional final recompression
 
-`global_basis_rank` fixes the final shared rank; `global_basis_tol` instead
-controls truncation relative to the existing shared factors. They are mutually
-exclusive. `global_basis_weights=D` uses already squared nonnegative sample
-weights for compression; `global_basis_coil_weighting=true` also uses CSM
-energy. These compression weights do not replace reconstruction weights.
+Use `global_basis_rank` to fix the final shared rank or `global_basis_tol`
+to limit truncation error relative to the existing shared factors. The two
+settings are mutually exclusive. For weighted compression, pass nonnegative,
+already squared sample weights as `global_basis_weights=abs2.(w)`, where
+$w$ holds $N_tN_{\mathrm{ro}}$ raw weights for one coil. Their squared
+magnitudes must sum to a positive finite value. Set
+`global_basis_coil_weighting=true` to include coil sensitivity energy as
+well. Reconstruction weights are specified separately.
 See [weighted recompression](/theory/low-rank#fixed-rank-and-weighted-recompression)
 for the metric and factor transformations.
 
-Sampled fitting, fixed final rank, weighted compression and the no-add check
-are opt-in. They do not automatically enable each other. Inspect phase checks
-and complete reconstruction errors rather than interpreting a factor-tail
-bound as an image-error guarantee. These are distinct from Direct Shared's
-Global strategy, which rotates coefficients of a snapshot parent and checks
-residuals against the original phase model.
+When refitting and recompression are both active, compare
+`report[].phase_check.relative_error` before recompression with
+`report[].compressed_phase_check.relative_error` afterwards. Both compare
+with the original residual modulation on sampled entries.
+`report[].compression.relative_error` estimates the extra truncation relative
+to the existing factors in the chosen metric. Use a separate
+[image comparison](/guide/validation) to assess reconstruction accuracy.
 
-The completed shared factors support the existing standard, batched and
-opt-in pruned CUDA execution subject to documented restrictions. See
-[setup/execution parameters](/reference/highorderlowrankop) and
-[multi-GPU execution](/guide/multi-gpu).
+The shared factors support standard and batched CUDA execution, as well as
+the optional pruned FFT. See the [operator reference](/reference/highorderlowrankop)
+and [multi-GPU guide](/guide/multi-gpu) for supported combinations.

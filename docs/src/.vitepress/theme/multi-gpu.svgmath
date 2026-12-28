@@ -1,0 +1,11 @@
+coilSignal \class{time}{s_c}=A_c x,\qquad c\in\mathcal C_g
+
+partialSignal \class{time}{s_{c,g}}=A_{c,g}x
+
+sumSignals \class{time}{s_c}=\sum_h\class{time}{s_{c,h}}
+
+coilImage \class{space}{u_g}=\sum_{c\in\mathcal C_g}A_c^{\mathsf H}W_c^{\mathsf H}W_c\,\class{time}{s_c}
+
+rankImage \class{space}{u_g}=\sum_c A_{c,g}^{\mathsf H}W_c^{\mathsf H}W_c\,\class{time}{s_c}
+
+normal A^{\mathsf H}W^{\mathsf H}WAx=\sum_g\class{space}{u_g}

@@ -60,6 +60,10 @@ pages = [
     "reference/girf-model.md", "reference/apply-girf.md",
     "reference/interp-traj-time.md", "reference/geometry.md",
 ]
+# Older documentation snapshots predate these two linked preparation examples.
+if isfile(joinpath(site, "src", "theory", "coordinate-systems.md"))
+    append!(pages, ["theory/coordinate-systems.md", "guide/field-preprocessing.md"])
+end
 @testset "Complete CPU examples from the website" begin
     for page in pages
         @testset "$page" begin

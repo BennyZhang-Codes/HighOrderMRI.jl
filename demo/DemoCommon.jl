@@ -5,8 +5,9 @@ using CUDA
 
 T             = Float32;
 path          = joinpath(@__DIR__, "")
-# data_mat      = "7T_2D_Spiral_1p0_200_r4.mat" 
-data_mat      = "7T_2D_EPI_1p0_200_r4.mat"  
+# A calling demo can select the acquisition before loading the common inputs.
+sequence      = isdefined(@__MODULE__, :demo_sequence) ? demo_sequence : "EPI"
+data_mat      = "7T_2D_$(sequence)_1p0_200_r4.mat"
 data_file     = joinpath(path, data_mat)
 
 @info "data file: $(data_file)"

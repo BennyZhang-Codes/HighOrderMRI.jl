@@ -294,11 +294,10 @@ end
 
 function good_response(url, method, timeout)
     path = PT.URIs.URI(url).path
-    if method == "HEAD"
-        return PT.PageResponse(200, url, "image/svg+xml")
-    end
     body = endswith(path, "symbols") ? "<html><p>Reconstruction mask</p></html>" :
            endswith(path, "highorderlowrankop") ? "<html><a href=\"https://github.com/owner/repository/blob/$SHA_A/src/op.jl\">Source</a></html>" :
+           endswith(path, "dev/theory/low-rank") ? """<html><h2>Method overview</h2><svg><g id="incremental-shared-workflow"></g></svg></html>""" :
+           endswith(path, "theory/low-rank") ? """<html><h2>Method overview</h2><img src="figure.svg"></html>""" :
            "<html><p>The common signal model is:</p></html>"
     return PT.PageResponse(200, url, "text/html; charset=utf-8", Vector{UInt8}(codeunits(body)))
 end
@@ -309,9 +308,10 @@ end
     requests = []
     fetch(url, method, timeout) = (push!(requests, (url, method, timeout)); good_response(url, method, timeout))
     @test PT.verify_site(root, SHA_A; attempts=1, fetch, emit=identity)
-    @test getindex.(requests, 2) == ["GET", "GET", "GET", "HEAD", "HEAD"]
-    @test length(Set(PT.URIs.URI(row[1]).query for row in requests)) == 5
+    @test getindex.(requests, 2) == fill("GET", length(PT.LIVE_PAGES))
+    @test length(Set(PT.URIs.URI(row[1]).query for row in requests)) == length(PT.LIVE_PAGES)
     @test all(row -> startswith(PT.URIs.URI(row[1]).path, "/package/dev/") && 0 < row[3] <= 10, requests)
+    @test PT.verify_site(root, SHA_A; prefix="v0.1.2", attempts=1, fetch=good_response, emit=identity)
     page = PT.LIVE_PAGES[3]
     stale = "<html>$SHA_A<a href=\"https://github.com/owner/repository/blob/$SHA_B/src/op.jl\">Source</a></html>"
     @test_throws PT.CheckError PT.check_response(page, PT.PageResponse(200, root, "text/html", Vector{UInt8}(codeunits(stale))), root, SHA_A)
@@ -321,10 +321,10 @@ end
                               (PT.LIVE_PAGES[1], PT.PageResponse(200, root, "text/html")),
                               (PT.LIVE_PAGES[1], PT.PageResponse(200, root, "text/html", collect(codeunits("The common signal model is:")))),
                               (PT.LIVE_PAGES[1], PT.PageResponse(200, root, "text/html", collect(codeunits("<html><script>The common signal model is:</script></html>")))),
-                              (PT.LIVE_PAGES[4], PT.PageResponse(200, root, "text/html"))]
+                              (PT.LIVE_PAGES[4], good_response(root * "v0.1.2/theory/low-rank", "GET", 10))]
         @test_throws PT.CheckError PT.check_response(page, response, root, SHA_A)
     end
-    @test_throws PT.CheckError PT.check_response(PT.LIVE_PAGES[4], PT.PageResponse(200, "http://example.test/package/", "image/svg+xml"), root, SHA_A)
+    @test_throws PT.CheckError PT.check_response(page, good_response("http://example.test/package/dev/reference/highorderlowrankop", "GET", 10), root, SHA_A)
     @test_throws PT.CheckError PT.origin("https://user:secret@example.test/")
     @test_throws PT.CheckError PT.origin("file:///tmp/site")
     @test_throws PT.CheckError PT.site_root(root * "?query=1")
@@ -337,15 +337,15 @@ end
         return good_response(url, method, timeout)
     end
     @test PT.verify_site(root, SHA_A; attempts=2, fetch=retry_fetch, sleep=value -> push!(waits, value), emit=value -> push!(messages, value))
-    @test count[] == 10 && waits == [10]
+    @test count[] == 2 * length(PT.LIVE_PAGES) && waits == [10]
     @test occursin("dev/: HTTP 200", first(messages))
     failures = Ref(0)
     bad_fetch(url, method, timeout) = (failures[] += 1; PT.PageResponse(503, url, "text/html"))
     @test !PT.verify_site(root, SHA_A; attempts=2, interval=0, fetch=bad_fetch, emit=identity)
-    @test failures[] == 10
+    @test failures[] == 2 * length(PT.LIVE_PAGES)
     ticks = [0.0, 121.0, 121.0]
     @test !PT.verify_site(root, SHA_A; fetch=bad_fetch, clock=() -> popfirst!(ticks), emit=identity)
-    @test failures[] == 10
+    @test failures[] == 2 * length(PT.LIVE_PAGES)
     records = [Dict("version" => "dev", "code_sha" => SHA_A, "docs_sha" => nothing),
                Dict("version" => "v0.1.0", "code_sha" => SHA_B, "docs_sha" => SHA_C)]
     manifest = Dict("schema_version" => 1, "stable" => "v0.1.0", "preview" => false,
@@ -391,16 +391,6 @@ end
             isopen(listener) && close(listener)
         end
     end
-end
-
-@testset "SVG byte preservation and explicit palette failure" begin
-    flush(stdout)
-    figures = normpath(joinpath(@__DIR__, "..", "src", "public", "figures", "adaptive-shared-basis"))
-    original = read(joinpath(figures, "Fig1_adaptive_shared_basis.svg"), String)
-    @test PT.dark_svg(original) == read(joinpath(figures, "Fig1_adaptive_shared_basis_dark.svg"), String)
-    @test_throws ArgumentError PT.recolor_svg("fill:#000000;")
-    @test_throws ArgumentError PT.recolor_svg("fill:rgb(1%,2%,3%);")
-    @test PT.recolor_svg("stroke:none;") == "stroke:none;"
 end
 
 @testset "Command arguments reject ambiguous and incomplete calls" begin

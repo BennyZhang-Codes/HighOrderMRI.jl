@@ -2,8 +2,10 @@
 
 Predict field waveforms by applying a calibrated frequency-domain response to
 nominal gradients in device coordinates. Each extra input dimension is processed
-independently, so separate shots need not be concatenated across their dead time.
-The output channel order comes from the response calibration.
+independently. If the gradient response persists between shots, include
+the relevant waveform history and gaps in the time axis. Treating shots
+independently discards that history. The response calibration determines
+the output channel order.
 
 This complete CPU example applies a matched-length identity response directly.
 It checks the array interface without invoking response expansion:
@@ -45,9 +47,10 @@ response tap, including for odd lengths. An already matched response length
 avoids this expansion path; it does not remove periodic-boundary effects.
 These numerical limitations remain in the implementation.
 
-The real inverse transform is returned. A physically compatible real response,
-consistent frequency ordering and matched sample intervals must be supplied;
-the API does not validate all these calibration conditions. A `GIRFModel`
+The function retains the real part of the inverse FFT. Supply a complex
+frequency response with Hermitian symmetry for a real impulse response,
+consistent frequency ordering and matched sample intervals.
+The API does not validate all these calibration conditions. A `GIRFModel`
 wrapper adds metadata but does not resample its response.
 
 ## API

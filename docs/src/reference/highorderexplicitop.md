@@ -1,8 +1,8 @@
 # `HighOrderExplicitOp`
 
 `HighOrderExplicitOp` is the Explicit family type and constructor.
-`implementation=:array` selects Array evaluation; `implementation=:kernel`
-selects CUDA direct kernels or GEMM and phase-reuse. Concrete implementation
+`implementation=:array` selects Array evaluation. `implementation=:kernel`
+selects CUDA acceleration with Direct kernel or GEMM and phase-reuse. Concrete implementation
 types are internal. See the [implementation guide](/guide/explicit),
 [Array options](/reference/explicit-array) and [CUDA options](/reference/explicit-cuda).
 
@@ -29,9 +29,12 @@ normal = normalOperator(op,D)*x
 ```
 
 `normalOperator` receives the already squared diagonal. `recon_HOOp` receives
-raw square-root weights instead. For CUDA paths, explicitly close the
-operator after its final use. Array `close` is a no-op; its model arrays stay
-referenced until the operator is dropped.
+raw square-root weights instead. Call [`close(op)`](/reference/resources#close)
+on the parent after the last product. Resident CUDA backends release their
+workspaces and cached phases. On multiple GPUs, this also stops the
+[sample workers](/guide/multi-gpu#gpu-workers-and-scheduling). Array and
+legacy CUDA operators have no persistent workers. Their model arrays
+remain live while referenced.
 
 ## Constructor API
 

@@ -1,0 +1,9 @@
+roi \class{space}{|\Delta f_0|}
+
+error e=\max\left(e_{\mathrm{mask}},e_{\mathrm{ROI}}\right)
+
+develop e<0.82\,\epsilon_H
+
+audit e<\epsilon_H
+
+model H\approx\class{time}{Q}\class{space}{S^{\mathsf H}}

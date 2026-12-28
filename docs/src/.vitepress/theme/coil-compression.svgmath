@@ -1,0 +1,9 @@
+noise W_n^{\mathsf H}\Psi_{\mathrm{acq}} W_n=I
+
+svd Y_{\mathrm{cal}} W_n=U\Sigma V^{\mathsf H}
+
+map T_{\mathrm{cc}}=W_n V_{N_c}
+
+data \class{time}{Y_{\mathrm{cc}}}=\class{time}{Y_{\mathrm{in}}}\,T_{\mathrm{cc}}
+
+maps \class{space}{C_{\mathrm{cc}}}=\class{space}{C_{\mathrm{in}}}\,T_{\mathrm{cc}}

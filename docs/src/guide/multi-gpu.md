@@ -1,26 +1,54 @@
+<script setup>
+import MultiGPUFigure from '../.vitepress/theme/MultiGPUFigure.vue'
+import CoilRankFigure from '../.vitepress/theme/CoilRankFigure.vue'
+</script>
+
 # Multi-GPU execution
 
 HighOrderMRI.jl can distribute operator construction and reconstruction over
-several NVIDIA GPUs. These stages use different decompositions. Choose the
-reconstruction strategy according to the arrays that must fit on each device;
-the sum of the GPUs' memory capacities does not establish that an operator fits.
+several NVIDIA GPUs. You can divide the work differently at each stage.
+Check which arrays each GPU must hold, since some data are replicated
+across devices.
 
-For `HighOrderLowRankOp`, `rsvd_distribution` selects how the factors are built,
-and `normal_distribution` selects how the completed operator is evaluated during
-iterative reconstruction. The default reconstruction strategy is `:single`.
+For `HighOrderLowRankOp`, `rsvd_distribution` applies to the local rSVD
+in Per-readout and Incremental Shared. Direct Shared Global can distribute
+factor projection separately. In all cases `normal_distribution` selects
+how the solver applies the completed operator. The default, `:auto`, uses
+one device unless you request standard execution with Pruned VkFFT on
+multiple GPUs. That combination distributes both coils and modes.
+
+Start with the [two-GPU example](#minimal-rank-example) for a small synthetic
+problem. For 3D shared factors, see [Accelerated NUFFT](/guide/accelerated-nufft)
+and [Memory and performance](/guide/performance) before selecting a schedule.
+
+## Method overview
+
+<MultiGPUFigure />
+
+**Figure 1. Two ways to distribute the weighted normal operator for a shared basis.**
+Shading marks the work of one GPU $g$ in a grid of coils (rows) and modes
+(columns). With channel distribution, each coil belongs to one GPU. With rank
+distribution, each participating GPU needs the complete signal $s_c$ for coil
+$c$ before applying its local adjoint. Using only $s_{c,g}$ would omit the
+[cross-rank terms](#cross-rank-terms-and-communication) from the other GPUs.
+
+The [coil–rank example](#four-coil-example) combines these two layouts.
+It shows which coil signals stay on one GPU and which require a host sum.
 
 ## Choose a decomposition
 
 | Operator and stage | Selection | Distributed work and storage |
 |:--|:--|:--|
-| Explicit legacy encoding | `HighOrderExplicitOp(...; implementation=:kernel, backend=:legacy)` | Masked voxels; each worker retains its spatial rows. |
-| Explicit resident encoding | `backend=:direct`, `:blocked`, `:cached`, or `:cached_full` | Samples; each worker retains all masked voxels and coils for its sample range. |
-| Low-rank rSVD setup | `rsvd_distribution=:voxel` | Masked voxels during factor construction and shared-basis updates. |
+| Explicit legacy encoding | `HighOrderExplicitOp(...; implementation=:kernel, backend=:legacy)` | Each worker stores the spatial rows for its assigned voxels. |
+| Explicit resident encoding | `backend=:direct`, `:blocked`, `:cached`, or `:cached_full` | Each worker processes its sample range using all masked voxels and coils. |
+| LowRank rSVD setup | `rsvd_distribution=:voxel` | Masked voxels during factor construction and shared-basis updates. |
+| Dual Region setup | `policy=:dual_region` with `arrayType=CuArray` and `gpus` | Spatial projection tiles across devices. |
 | Weighted CUR setup | `policy=:weighted_cur` with `arrayType=CuArray` and `gpus` | Temporal and spatial projection tiles across the listed devices. |
-| Low-rank reconstruction | `normal_distribution=:single` | CPU execution with `arrayType=Array`, or primary-GPU execution with `CuArray`. |
-| Low-rank reconstruction | `normal_distribution=:channel` | Receive coils; shared temporal and spatial factors are retained in full on each worker. |
-| Low-rank reconstruction | `normal_distribution=:rank` | Shared temporal and spatial factor columns; coil-map columns are also distributed, and samples are processed in batches. |
-| Low-rank reconstruction | `normal_distribution=:readout` | Independent readouts; requires `method=:per_readout`. |
+| LowRank reconstruction | `normal_distribution=:auto` | [Coil and rank scheduling](#pruned-fft-on-rank-workers) for standard multi-GPU Pruned VkFFT, otherwise `:single`. |
+| LowRank reconstruction | `normal_distribution=:single` | CPU execution with `arrayType=Array`, or primary-GPU execution with `CuArray`. |
+| LowRank reconstruction | `normal_distribution=:channel` | Each worker processes a subset of coils. Shared factors are replicated. Per-readout factors can also be streamed or regenerated. |
+| LowRank reconstruction | `normal_distribution=:rank` | Distribute shared factor columns. Workers keep subsets of the coil maps or stream them from the host with an optional [coil and rank schedule](#pruned-fft-on-rank-workers). |
+| LowRank reconstruction | `normal_distribution=:readout` | Each worker processes independent readouts. Requires `method=:per_readout`. |
 
 Changing the GPU decomposition preserves the selected encoding representation,
 including its rank and phase terms. Floating-point reduction order can change.
@@ -29,8 +57,7 @@ parameters described in [Low-rank shared subspace](/theory/low-rank).
 
 ## Runtime requirements
 
-Start Julia with enough default threads for the selected workers. For example,
-to expose two physical GPUs and provide two worker threads plus a coordinator:
+This command makes two GPUs visible to Julia and starts three Julia threads.
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 julia --threads=3 --project=.
@@ -42,7 +69,7 @@ and 5. The public low-rank constructor uses `first(gpus)` as the primary GPU,
 which holds the solver vectors. It does not expose a separate `primary_gpu`
 keyword.
 
-Check CUDA before constructing an operator:
+Check that CUDA can see the selected devices before constructing the operator.
 
 ```julia
 using CUDA
@@ -51,21 +78,45 @@ CUDA.functional() || error("CUDA is not functional")
 collect(CUDA.devices())
 ```
 
-Provide at least one default Julia thread per active GPU worker for effective
-concurrent submission; an additional coordinator thread is useful. Fewer threads
-can serialize transfers and kernel submission. GPU IDs must be unique.
+Use distinct GPU IDs. Allow one Julia thread per active GPU and one more
+for coordination. Julia schedules the worker tasks on the default thread
+pool. Each worker selects its CUDA device, but has no dedicated CPU thread.
+Too few threads can serialize transfers and kernel launches.
+
+## GPU workers and scheduling
+
+The operator determines how to divide the work. Resident Explicit and
+distributed LowRank use the same worker queues to run that work. Each
+active GPU has a Julia task that owns its local arrays and plans. The
+coordinator sends jobs to the workers and collects their replies before
+reporting an error.
+
+| Execution path | When workers start | How work is divided |
+|---|---|---|
+| Legacy Explicit | Temporary tasks for each product | Masked voxels |
+| Resident Explicit on multiple GPUs | During construction | Contiguous sample ranges |
+| LowRank with `:channel` or `:readout` | First normal request. Local coil storage can start workers on the first forward or adjoint call. | Coils or readouts |
+| LowRank with `:rank` | First product or normal request. Fixed-rank Packed24 W-CUR can start workers during construction. | Modes, optionally assigned separately for each coil |
+
+For LowRank, `normal_distribution` selects the decomposition. Within
+the [pruned rank path](#pruned-fft-on-rank-workers), `normal_options.schedule`
+assigns individual coil–mode pairs. The automatic schedule is `:coil_rank`.
+The [four-coil schedule](#four-coil-example) requires an explicit selection.
+See [resource lifecycle](#resource-lifecycle) for reuse and cleanup.
 
 ## Legacy explicit encoding: voxel decomposition
 
-`HighOrderExplicitOp` uses voxel decomposition with the default `backend=:legacy`.
+`HighOrderExplicitOp(...; implementation=:kernel)` uses voxel decomposition
+with its default `backend=:legacy`.
 Each GPU retains its field-map values, basis rows, coil-map rows, and workspaces.
-Partial forward signals are summed on the host; adjoint voxel results are
-gathered into their original masked positions. This backend uses CPU solver
+The host sums the partial k-space signals in the forward operation and
+restores the original voxel order within the mask in the adjoint. This backend uses CPU solver
 storage.
 
 ## Resident explicit encoding: sample decomposition
 
-For resident solver storage and sample decomposition, select a resident backend:
+The following example splits the samples across two GPUs and keeps the
+solver vectors on the first GPU.
 
 ```julia
 op = HighOrderExplicitOp(grid, kspha, times; implementation=:kernel,
@@ -81,25 +132,25 @@ op = HighOrderExplicitOp(grid, kspha, times; implementation=:kernel,
 
 The first selected GPU owns the solver vectors. Each worker evaluates its
 contiguous sample range using the complete masked spatial model and all coils.
-The input image and partial output images pass through reusable host buffers;
+The input image and partial output images pass through reusable host buffers.
 GPU peer access is not required. Forward samples are assembled in their original
 order, while adjoint and normal image contributions are summed.
 
 `:blocked` reuses each complex phase block in both products of the weighted
 normal. `:direct` evaluates the direct kernels. `:cached` and `:cached_full`
-retain all local phase rows; `:cached_full` also uses a full sample-by-coil
+retain all local phase rows. `:cached_full` also uses a full sample-by-coil
 workspace. With `:blocked`, `phase_cache_bytes` optionally retains a prefix of
 complete phase blocks on each GPU. Its default is zero. The cache budget counts
 complex phase entries, so include model arrays, scratch, solver storage, and
 library workspaces when checking memory on every device.
 
 Pass GPU data and weights to `recon_HOOp` for resident execution. Call `close(op)`
-after the final use; the wrapper does not release resident explicit operators.
+after the final use. The wrapper does not release resident explicit operators.
 See [Choose an operator](/guide/operators) for backend settings.
 
 ## Low-rank setup: voxel-distributed rSVD
 
-Use these constructor keywords to build local low-rank factors on voxel shards:
+These settings split the masked voxels across two GPUs during factorization.
 
 ```julia
 setup_options = (;
@@ -114,7 +165,7 @@ setup_options = (;
 Pass `setup_options...` to `HighOrderLowRankOp` together with the model inputs.
 
 For readout $i$, let $H_i$ be the residual phase matrix. Voxel distribution
-partitions its columns and the corresponding rows of the random test matrix:
+partitions its columns and the corresponding rows of the random test matrix.
 
 $$
 H_i\Omega_i = \sum_g H_{i,g}\Omega_{i,g},
@@ -132,22 +183,21 @@ masters in host RAM. Rank workers upload only their own columns.
 
 Explicit `rsvd_distribution=:voxel` requires CUDA, a nonempty list of unique GPU IDs,
 `rsvd_finalize=:gram`, and `rsvd_backend=:kernel` or `:chunked`.
-Explicit voxel setup accepts a single GPU; the number of selected devices
+Voxel distribution also works on a single GPU. The number of selected devices
 must not exceed `count(mask)`. With `rsvd_distribution=:auto`, voxel distribution is selected for CUDA with
 multiple GPUs, the kernel backend, and Gram finalization. The chunked backend
 requires explicit `:voxel` selection.
 
-The fused kernels process sketch columns in batches of at most 16. This is a
-kernel launch detail, not a rank limit: the sketch-width bound is
+The fused kernels process sketch columns in batches of at most 16. The full
+sketch can span several batches, subject to the bound
 `L_rank + rsvd_oversample <= min(nSam, nVox)`. `rsvd_chunk` bounds the voxel
-blocks used by the chunked implementation; it does not control reconstruction
-sample batches.
+blocks used by the chunked implementation. Reconstruction uses a separate sample batch size.
 
 ### Optional no-add check during shared-basis construction
 
 `shared_noadd_check=false` is the default. Set it to `true` only with
-voxel-distributed shared rSVD (`method=:incremental_shared`,
-`method=:incremental_shared`, CUDA and Gram finalization). It is independent of
+voxel-distributed shared rSVD (`method=:incremental_shared`, CUDA and
+Gram finalization). It is independent of
 whether reconstruction later uses `:single`, `:channel`, or `:rank`.
 
 The update still computes the projection coefficients and the residual after
@@ -160,20 +210,22 @@ The initial update also uses the original path because no shared basis exists.
 
 This option does not loosen the tolerance, truncate the requested local rank, or
 replace the projection. On the early-return path, the reported relative error
-uses the full residual norm; it can differ from the original diagnostic, which
+uses the full residual norm. It can differ from the original diagnostic, which
 discards tiny residual eigenvalues. That diagnostic difference does not feed
-back into factor construction. The option affects setup work, not CG batching
-or the GPU communication strategy.
+back into factor construction. CG batching and GPU communication remain unchanged.
 
 ## Iterative reconstruction: channel-distributed normal operator
 
 Select `normal_distribution=:channel` on a CUDA operator with at least two GPUs.
-Each worker evaluates its assigned coils using the full shared `q` and `basis`.
-For coil groups $\mathcal C_g$ and diagonal sample weights $W$,
+The first `min(length(gpus), nCha)` devices each evaluate a group of coils.
+With shared factors each worker uses the full `q` and `basis`.
+Let $\mathcal C_g$ denote the coils assigned to worker $g$ and $W_c$ the
+$N\times N$ diagonal block of $W$ for coil $c$. `recon_HOOp` repeats the
+same sample weights across coils. The normal product is
 
 $$
 A^H W^H W A x
-= \sum_g \sum_{c\in\mathcal C_g} A_c^H W^H W A_c x.
+= \sum_g \sum_{c\in\mathcal C_g} A_c^H W_c^H W_c A_c x.
 $$
 
 The input image is broadcast through host memory, and the workers' image
@@ -184,77 +236,48 @@ right-hand side. A standalone adjoint before backend creation uses the primary
 GPU.
 
 By default, the primary worker uses views of the source operator's
-storage; the other workers receive copies. Coil maps are partitioned. Adding
-workers therefore reduces coil-map storage per worker but does not reduce the
-full shared-factor storage required on each GPU. For independent per-readout
-factors, `:cpu` or `:regenerate` storage instead uses bounded GPU queues.
+storage. The parent still holds **all coil maps on the primary GPU**.
+Other workers receive their assigned coil maps and a complete copy of the
+shared factors. To reduce coil-map storage on the primary GPU as well,
+see [local coil storage](#local-coil-storage). For independent Per-readout
+factors, `:cpu` or `:regenerate` storage uses bounded GPU queues.
 
 ### Optional batched execution within each coil group
 
-`normal_method=:batched` keeps this coil partition and uses batched cuFFT and
-Julia CUDA kernels within each worker. It also supports one GPU with
-`normal_distribution=:single`. It requires shared 3D Float32 CUDA factors and
-the optional NonuniformFFTs 0.9.6 extension. The default remains `:standard`.
-The setting applies to Incremental Shared and Direct Shared factors without changing them,
-the NUFFT support, or the FFT grid. `normal_coil_batch_size=2`, `4`, or `8`
-controls the batch workspace; larger batches can require more GPU memory.
-The single-GPU path avoids host staging for its normal and cached adjoint.
-Multiple GPUs retain the host-staged reduction described above.
-
-See [batched CUDA execution](/reference/highorderlowrankop#optional-batched-cuda-execution)
-for the extension/backend distinction, initialization example and supported
-combinations. Readout sampling, Q refitting and weighted final compression
-are separate construction options; keep them fixed when measuring execution
-speedups.
+With shared 3D Float32 factors, `normal_method=:batched` processes
+2, 4 or 8 coils together within a worker. The [NUFFT guide](/guide/accelerated-nufft)
+covers cuFFT, Pruned VkFFT, cooperative gather and the required backend.
 
 ### Local coil storage
 
 For large 3D problems, the complete coil maps and a separate single-transform
-plan can consume much of the primary GPU's memory. With `channel_storage=:local`,
+plan can consume much of the primary GPU's memory. Set `channel_storage=:local`
+inside `normal_options` with `normal_method=:batched`,
+`normal_distribution=:channel` and `fft=:vkfft_pruned`. Then
 the parent keeps the shared factors, mask and coil maps on the host. Each
 worker, including the primary, uploads all modes and just its assigned coil
 maps. Both dense and Packed24 spatial factors are supported. Each card must
 still fit the full factors, FFT workspace, interpolation tables and local data.
 
-Select the [NonuniformFFTs backend and build the native resources](/reference/highorderlowrankop#experimental-pruned-fft-combination)
-first. For a 3D Float32 shared operator, add these execution settings to the
-existing constructor keywords. The resource paths below refer to local build
-outputs.
-
-```julia
-native = (fft=:vkfft_pruned, channel_storage=:local,
-          native_ptx=ENV["HIGHORDERMRI_NATIVE_PTX"],
-          vkfft_library=ENV["HIGHORDERMRI_VKFFT_LIBRARY"],
-          coefficient_cache_bytes=8 << 30)
-cooperative = (; native..., gather=:cooperative)
-execution = (; arrayType=CuArray, gpus=[0, 1], normal_distribution=:channel,
-             normal_method=:batched, normal_coil_batch_size=4,
-             normal_options=cooperative)
-op = HighOrderLowRankOp(grid, kspha, times; fieldmap, csm, mask, execution...)
-```
-
-Use `normal_options=native` for the original gather. The cooperative version
-assigns four threads to each sample within a coil. The four coils in the
-FFT batch use separate CUDA blocks and share one point table per worker.
-The scatter is unchanged. The coefficient
-budget applies only to the scatter cache. It does not cap total memory.
+See the [local coil example](/guide/accelerated-nufft#coil-batches) for
+the native resource options. Each worker can use a four-thread gather
+with a batch of four coils.
 
 A forward, adjoint or normal call can start the workers. A bare adjoint
 applies no sample weights. The first normal call fixes the weights until the
 backend is released. With CGNR and `NoNormalization()`, [`recon_HOOp`](/reference/recon-hoop)
-also accepts raw data and weights on the CPU. Workers weight their own coils
-and sum the backprojections on the host. The solver vectors stay on the
-primary GPU.
+also accepts raw data and weights on the CPU. This path requires a zero
+initial image. Workers weight their own coils and sum the backprojections
+on the host. The solver vectors stay on the primary GPU.
 
 ## Rank-distributed shared execution
 
 Select `normal_distribution=:rank` when shared-factor replication is the memory
 constraint. Both construction paths require `arrayType=CuArray`, at least two
-unique GPU IDs and shared spatial factors. Incremental Shared setup additionally
-requires:
+unique GPU IDs and shared spatial factors. For Incremental Shared, use the following settings.
 
-- `method=:incremental_shared` (the default);
-- voxel-distributed rSVD, either explicit `:voxel` or eligible `:auto`;
+- `method=:incremental_shared` (the default)
+- voxel-distributed rSVD, either explicit `:voxel` or eligible `:auto`
 - `rsvd_finalize=:gram` and a compatible kernel or chunked setup backend.
 
 Direct Shared (Global strategy) instead uses
@@ -269,18 +292,18 @@ fitting the spatial coefficients. See the
 [Weighted CUR example](/guide/weighted-cur#use-the-policy).
 
 The parent operator retains complete `q`, `basis`, and CSM arrays in host RAM.
-Persistent workers and NFFT plans are created on the first forward, adjoint, or
-normal request. Each worker receives all sample rows of its temporal rank
-columns, the matching spatial columns, and a subset of coil-map columns. The
-number of active workers is at most `min(length(gpus), shared_rank, nCha)`.
-When at least two workers are active, the public constructor's primary worker
-receives one rank column to leave room for solver storage; remaining columns
-are divided among the other workers. A rank or coil count of one limits
-execution to one worker even if more GPUs are listed.
-Coil-map assignment also accounts for the estimated factor and primary-device
-storage.
+Workers usually start on the first forward, adjoint or normal request.
+Fixed-rank Weighted CUR can start them during construction with a
+[pruned rank schedule](#pruned-fft-on-rank-workers) and Packed24 storage.
+Each worker receives all sample rows of its temporal columns and the
+matching spatial columns. At most `min(length(gpus), shared_rank, nCha)`
+workers participate. A rank or coil count of one limits execution to one worker.
 
-Coil-map ownership is storage placement: all rank workers evaluate every coil.
+In the original `:rank` partition without a schedule, all workers evaluate
+every coil. With multiple workers, the primary worker receives one rank
+column to leave room for solver storage. The other workers split the remaining
+columns. Each worker stores a subset of coil maps, accounting for factor
+storage and the additional memory required on the primary GPU.
 For a coil whose map is owned by another worker, the map is uploaded from the
 host master into a reusable single-coil buffer. Each worker still needs full
 image-grid/NFFT workspaces and its factor columns, so rank distribution does not
@@ -290,41 +313,53 @@ NFFT workspaces, solver arrays, and full-size residual or objective checks.
 
 ### Cross-rank terms and communication
 
-For one coil, write $A_c = \sum_g A_{c,g}$, where each worker evaluates its
-rank columns. The weighted normal is
+For each coil let $\mathcal R_{c,g}$ be the set of modes assigned to
+worker $g$. With $A_{cr}$ the contribution of one mode, define
+
+$$
+A_{c,g} = \sum_{r \in \mathcal R_{c,g}} A_{cr}, \qquad
+A_c = \sum_g A_{c,g}.
+$$
+
+The sets partition the modes **for each coil**. A worker can hold a
+column that it uses for only some coils. With the same per-coil
+weight blocks $W_c$, the [weighted normal](/theory/low-rank#weighted-normal-and-rank-execution)
+is
 
 $$
 A^H W^H W A x
-= \sum_c \sum_g A_{c,g}^H W^H W
+= \sum_c \sum_g A_{c,g}^H W_c^H W_c
   \left(\sum_h A_{c,h}x\right).
 $$
 
-For each sample batch and coil, workers download their partial forward signals.
-The host sums these signals and broadcasts the complete signal back to every
-rank worker. Each worker applies `abs2.(weights)` and its local adjoint. After
+When multiple workers share a coil, they download their partial forward
+signals for each sample batch. The host sums them and broadcasts the complete
+signal back to those workers. A worker handling every mode of a coil can
+keep its signal on the device. Each worker applies the diagonal of $W_c^H W_c$ once
+and then its local adjoint. After
 all batches and coils, partial images are summed on the host and copied to the
 primary GPU. This order retains every cross-rank term. Summing independent
 per-rank normal products would omit those terms and compute a different
 operator.
 
-Compared with channel distribution, rank distribution adds sample-domain
-reduction and broadcast for each batch and coil. It uses host buffers and does
-not require GPU peer access. Lower factor storage per GPU is accompanied by
-additional communication; runtime depends on the actual problem and hardware.
+The reduction and broadcast for shared coils use host buffers and do not
+require GPU peer access. The [schedule](#pruned-fft-on-rank-workers)
+determines how many coils need these transfers and how many factor columns
+each GPU stores.
 
 ### Sample batching and memory
 
 `normal_sample_batch_size::Int=12_000_000` is a positive upper bound on samples
 per NFFT batch in rank mode. The effective batch is
 `min(nSam * nDyn, normal_sample_batch_size)`. Rows follow the flattened
-sample-then-dynamic order; a batch may span readouts, and the final batch may be
+sample-then-dynamic order. A batch may span readouts, and the final batch may be
 shorter if the active NFFT backend supports changing the plan's output length.
 All samples and factor columns are evaluated.
 
 Smaller batches reduce sample-vector and NFFT node/interpolation storage. NFFT
 nodes are updated as batches change, and more batches require more transforms
 and transfers. Each worker's temporal factor still contains all sample rows for
-its rank columns; spatial factors, coil maps, full image grids, solver vectors,
+its rank columns. Spatial factors, coil maps, full image grids, solver vectors,
 host factor masters, and complete input/output data are not bounded by this
 keyword. It does not bound rSVD setup or constructor phase-folding buffers and
 is unused by `:single`, `:channel`, and `:readout`, although the constructor
@@ -335,7 +370,7 @@ the sample count but leaves the plan's declared output shape unchanged. A shorte
 last batch can therefore raise `DimensionMismatch`. With this backend, use one
 full batch or a batch size that divides `nSam * nDyn` exactly. The
 NonuniformFFTs backend supports variable-length sample batches. If that optional package is installed in your Julia
-environment, select it before creating the operator:
+environment, select it before creating the operator.
 
 ```julia
 using HighOrderMRI, AbstractNFFTs, NonuniformFFTs
@@ -347,50 +382,173 @@ existing operator's plans.
 
 ### Pruned FFT on rank workers
 
+With multiple GPUs, `normal_method=:standard` and `normal_options.fft=:vkfft_pruned`,
+the default `normal_distribution=:auto` selects `:rank` and `schedule=:coil_rank`.
+Supply the native resources and use one batch for all ADC samples.
+The [rank worker example](/guide/accelerated-nufft#rank-workers) shows the full call.
+Specifying `gpus` alone leaves the solver on one device. The CPU stages coil
+maps and sums partial signals. GPU workers run the transforms and interpolation.
+
+Set `normal_options.schedule` to choose another schedule. To keep the original
+partition, specify `normal_distribution=:rank` and omit `schedule`. With multiple
+workers that partition reserves space for CG by assigning one column to the primary GPU.
+
+| Schedule | Work assignment |
+|---|---|
+| `:balanced` | Divide the factor columns approximately evenly. All devices process each coil. |
+| `:coil_rank` | Alternate coils across pairs of workers. Workers keep extra columns to reduce the number of devices contributing to each coil. |
+| `:coil_rank_compact` | Rotate boundary columns across coils to balance work with fewer copies. All workers participate in each coil. |
+| `:coil_rank_batched` | Give each secondary GPU groups of four coils. Split its first group with the primary GPU and process its remaining groups locally. |
+
+For each coil, every mode contributes exactly once. The workers sum partial
+signals in acquisition order before applying data weights and the adjoint.
+This preserves cross-mode terms. Floating-point reduction order can change.
+The schedule leaves the factors and their rank unchanged.
+
+With five workers, 32 coils and rank 31, `:coil_rank` assigns columns 1–6
+to the primary worker. One worker in each of two pairs handles the rest
+of each coil. The two pairs store columns 7–19 and 19–31 respectively.
+They alternate which pair evaluates column 19. This uses 58 resident
+columns across the devices and three devices per coil. With
+`:coil_rank_compact`, the same work uses 34 resident columns and all five
+devices per coil. Both schedules give the primary worker 192 coil–mode
+pairs and each other worker 200.
+
+Rebuild older PTX files if they lack the fused rank kernels.
+Use `:coil_rank_compact` when memory limits the number of resident columns.
+With only one or two workers the single-coil schedules can reduce to a rank split.
+
+### Four-coil example
+
+Consider 32 coils, 14 modes and five GPUs. With `:balanced`, every GPU
+computes part of every coil signal. The
+[four-coil schedule](/guide/accelerated-nufft#four-coil-rank-workers)
+gives each secondary GPU two batches of four coils. It shares the first
+batch with GPU 0 and handles the second on its own.
+
+<CoilRankFigure />
+
+**Figure 2. Where does each coil signal travel?**
+(a) Read across a row to see who computes modes 1–14 for each of four
+coils. On the right, GPU 0 and GPU 1 split coils 1–4 at mode 6. GPU 1
+handles all modes for coils 5–8. Blue rows stay on one GPU.
+(b) For coil 5, the rank split sends five partial signals to the host
+and returns the sum to all five GPUs. With four-coil batching, GPU 1
+already has the complete signal. Both schedules preserve the
+[cross-rank terms](#cross-rank-terms-and-communication) and sum the five
+partial images on the host.
+
+| Schedule | Coils requiring a signal sum | GPUs contributing to each such sum | Coil–mode pairs per GPU (0–4) |
+|:--|--:|--:|:--|
+| `:balanced` | 32 | 5 | 64, 96, 96, 96, 96 |
+| `:coil_rank` | 32 | 3 | 64, 96, 96, 96, 96 |
+| `:coil_rank_batched` | 16 | 2 | 92, 88, 88, 88, 92 |
+
+All three schedules evaluate **448 coil–mode pairs** per forward or adjoint
+application. For one normal product, the signal data sent to the host drop
+from $32 \times 5 = 160$ to $16 \times 2 = 32$ coil vectors. The same
+counts apply on the way back. This 80% reduction applies only to coil
+signals. Image transfers and FFT work remain. Each secondary GPU stores
+all 14 modes and uses four FFT grids, so check device memory before
+selecting `:coil_rank_batched`.
+
+### Four-coil buffers and setup
+
+`:coil_rank_batched` requires complete groups of four and at least two
+modes. It uses up to `min(length(gpus), shared_rank, nCha ÷ 4 + 1)` workers.
+Each worker keeps its assigned coil maps on the device.
+
+The four-coil transfer buffers hold two four-coil ADC blocks per secondary
+GPU, one masked input image and one masked output per worker. For `p` workers,
+this uses `8 * (8 * (p - 1) * nSam * nDyn + (p + 1) * nVox)` bytes of pinned
+host memory. Fixed-rank Packed24 W-CUR counts buffers allocated during
+construction against its host budget. With an explicit `max_memory_bytes` or
+too little free memory, worker setup waits until the first operator call.
+If the basis fails its audit, the constructor releases any grids and buffers
+already prepared.
+
+With `schedule=:coil_rank_batched`, each worker builds its interpolation
+table in its own point order. For half-width 3 and grid dimensions divisible
+by four and at least 12, the worker records the stencil offsets as it fills
+the point list. Other grid sizes use the general tile lookup.
+
+After the basis passes the audit, the primary GPU folds the phase corrections
+and normalization into the host copy of `Q`. During four-coil plan preparation
+it processes several columns at a time if memory permits. The temporary buffer
+uses at most 256 MiB or one column, whichever is larger. A single column
+suffices when the FFT plan needs the remaining space.
+
+Workers can upload their modes and coil maps while the FFT plans finish
+if each GPU has room for both. Each worker copies its contiguous block of
+`Q` directly from the host matrix. Packed24 requires two transfers per mode
+range, one for the packed values and one for the scales. The secondary GPUs
+each copy a contiguous group of coil maps. The primary copies the first
+four maps from each group separately.
+
 With enough memory, set `normal_sample_batch_size=nSam*nDyn` to process every
-ADC of a coil in one batch. Each mode then needs one forward and one adjoint
+ADC sample for one coil in one batch. Each mode then needs one forward and one adjoint
 FFT per coil in a normal product. This setting also works with the standard
 rank path.
 
-For 3D Float32 shared factors, the optional NonuniformFFTs 0.9.6 CUDA path can
-reuse the worker's FFT grid, fuse the masked image operations with padding and
-cropping, and share one interpolation table between both directions. Build the
-[native resources](/reference/highorderlowrankop#experimental-pruned-fft-combination)
-and select the backend after loading HighOrderMRI. For an existing W-CUR
-problem with at least two visible GPUs and an image `x` on GPU 0, use
+Pruning requires the full ADC batch. The interpolation table depends on
+the exact ADC order and grid. See [rank workers](/guide/accelerated-nufft#rank-workers)
+for the settings and [storage estimates](/guide/performance#shared-factor-storage)
+for the table and pipeline sizes.
 
-```julia
-using HighOrderMRI, CUDA, AbstractNFFTs, NonuniformFFTs
-AbstractNFFTs.set_active_backend!(NonuniformFFTs.backend())
+For fixed-rank Weighted CUR with Packed24 storage and
+`schedule=:coil_rank_batched`, each GPU can keep its share of the feature
+matrix and output factor until projection finishes. The workers compute
+the phase in tiles, then copy the completed columns into disjoint rows
+of the host factor. The temporal factor uses ADC rows and the spatial
+factor uses masked voxels. The builder checks the host and each GPU
+separately for each factor. The two factors need not use the same transfer
+path.
 
-resources = "/path/to/resources"
-op = HighOrderLowRankOp(grid, kspha, times; fieldmap, csm, mask,
-    arrayType=CuArray, gpus=[0, 1], method=:direct_shared, strategy=:global,
-    policy=:weighted_cur, epsilon_H=0.01, adaptive_options=(; spatial_storage=:packed24),
-    normal_distribution=:rank, normal_method=:standard,
-    normal_sample_batch_size=length(times),
-    normal_options=(fft=:vkfft_pruned,
-        native_ptx=joinpath(resources, "highorder_native.ptx"),
-        vkfft_library=joinpath(resources, "libhighorder_vkfft.so")))
-signal = try
-    op * vec(x)
-finally
-    close(op)
-end
-```
+Inspect `joint_basis_report[].deployment.temporal.assembly` and
+`joint_basis_report[].deployment.spatial.assembly` for the paths used.
 
-The point table covers the original ADC order and a fixed grid. Changing
-the nodes between batches would invalidate it. For smaller batches, omit
-`normal_options`. Each worker needs about 80 bytes per ADC and 12 bytes per
-masked voxel for the tables, plus tile indices, temporary storage, the
-NUFFT plan and the usual rank buffers. Check each device separately.
+| Value | Transfer to the host |
+| --- | --- |
+| `:host_shards` | Each worker returns its complete shard, column by column. |
+| `:host_segments` | For Packed24, two pinned buffers alternate between projection and download. |
+| `:host_tiled` | Each worker returns one projection tile at a time. |
+
+When a whole shard would exceed the budget, the temporal projection falls
+back to tiles. Scheduled Packed24 spatial projection can still use segments
+if both buffers fit and the host can pin them. Otherwise it uses tiles.
+All three paths keep the same 32-voxel scale groups.
+
+For scheduled, fixed-rank Packed24 W-CUR, the constructor can prepare FFT
+plans and interpolation tables during factor construction. Workers start
+after the basis passes its audit. An explicit `adaptive_options.max_memory_bytes`
+or insufficient memory for early setup defers worker initialization until
+first use and disables whole-shard returns. Close the parent even if you
+never apply it.
+
+The single-coil schedules prepare a transfer window of up to four coils in
+parallel with worker setup. As each slot becomes available, the worker
+prefetches the next coil map into that slot. The forward pass restores
+acquisition order before summing contributions from all ranks of a coil.
+Each worker caches the normal weights once and applies them in the ADC
+reordering step before backprojection. A bare adjoint remains unweighted.
+
+For CGNR with `NoNormalization()`, [`recon_HOOp`](/reference/recon-hoop)
+accepts a host data matrix and raw sample weights. The single-coil schedules
+reuse the transfer window for the weighted right-hand side. The wrapper computes `abs2` on the
+host whether the input weights reside on the CPU or GPU. Scheduled rank
+CGNR with `NoNormalization()` requires a zero start. Release the backend
+before changing weights. With a partial mask, a scalar zero start, a finite
+nonnegative scalar L2 weight and at most `count(mask)` iterations,
+[CGNR](/reference/recon-hoop#solver-and-storage-choices) can also keep
+its solver vectors inside the mask.
 
 ### Minimal rank example
 
 This small synthetic example demonstrates construction, sample batching, and
 reconstruction using only the package's default NFFT backend. Run it from the
 repository project with two visible GPUs and at least three Julia threads.
-It is a usage example, not an accuracy or performance benchmark.
+The data come from the same operator used in the solve, so the example
+checks the calling sequence only.
 
 ```julia
 using HighOrderMRI, CUDA, RegularizedLeastSquares
@@ -413,7 +571,6 @@ op = HighOrderLowRankOp(grid, kspha, times;
     fieldmap, csm, mask,
     arrayType=CuArray,
     gpus=[0, 1],
-    method=:incremental_shared,
     method=:incremental_shared,
     L_rank=4,
     rsvd_oversample=2,
@@ -440,11 +597,11 @@ finally
 end
 ```
 
-The batch size 32 splits 96 sample/dynamic points into three equal batches and
+A batch size of 32 processes the 96 samples in three equal batches and
 avoids the default backend's output-shape limitation. Choose a batch size for
 your problem's memory and transfer costs. Replace the synthetic inputs and
 solver settings for real data. To enable the optional setup check, change only
-`shared_noadd_check=true`; its default remains false.
+`shared_noadd_check` to `true`.
 
 ## Iterative reconstruction: readout-distributed normal operator
 
@@ -458,16 +615,17 @@ With `per_readout_storage=:cpu`, each assigned spatial block is streamed once
 across the worker group per normal application. Channel distribution streams
 the bank on every worker. Readout distribution stores all coil maps on each GPU
 and uses at most one worker per readout. `:regenerate` replaces uncached factor
-transfers with generation on demand. It remains a per-readout representation;
-`:readout` is not available with the shared layout.
+transfers with generation on demand. The `:readout` distribution requires
+independent per-readout factors.
 
 ## Resource lifecycle
 
 `recon_HOOp` accepts raw sample weights, typically square-root density weights,
 and forms the corresponding weighted encoding. The normal term is
 $A^H W^H W A$. When calling `normalOperator(op, D)` directly, `D` must already
-contain the real, nonnegative diagonal of $W^H W$. Low-rank distributed modes
-require identical sample weights for every coil.
+contain the real, nonnegative diagonal of $W^H W$. Distributed LowRank
+modes and batched `:single` accept one block of `nSam * nDyn` entries or
+the same block repeated for every coil.
 
 `recon_HOOp` releases the low-rank owned backend in a `finally` block by
 default, including on a reconstruction exception. With
@@ -477,14 +635,14 @@ rank mode or with local coil storage, or after direct normal use, release
 resources explicitly.
 
 ```julia
-close(op)
-# To release only the owned execution backend:
-release_highorder_normal_backend!(op)
+release_highorder_normal_backend!(op)  # Keep the parent and its source queue for reuse.
+close(op)                              # After the final use, also close the queue.
 ```
 
-The release stops workers and releases their device arrays and plans. Host
-factor masters remain with rank and local coil operators; dropping the operator and other
-references makes those arrays eligible for garbage collection. A later use of
+Resident Explicit and distributed LowRank [release each shard on its GPU](/reference/resources#close)
+and wait for all workers to exit before releasing shared host buffers. Rank and
+local coil operators retain the complete factors on the host until all
+references to those arrays are gone. A later use of
 the parent operator recreates its backend lazily. For distributed modes and
 batched `:single` execution, release the backend before requesting a normal
 with different weights, and create a fresh normal view after release. Closing
@@ -496,8 +654,8 @@ regeneration queue. Resident explicit operators require their own explicit
 `close(op)` after their final use. Operators and their derived normals share
 mutable workspaces and must not be applied concurrently.
 
-Before replacing a large operator, release it and remove references before
-starting the next construction:
+To free memory before building a new operator, close the old one and drop
+any remaining references to it.
 
 ```julia
 close(op)
@@ -505,17 +663,20 @@ op = nothing
 GC.gc()
 ```
 
-`@rebuild_HOOp` performs this replacement sequence. CUDA.jl maintains reusable
-memory pools, so releasing live arrays does not necessarily reduce the reserved
-memory reported by `nvidia-smi` immediately.
+`@rebuild_HOOp` performs this replacement sequence. When checking memory
+after `close(op)`, distinguish active allocations from memory that CUDA.jl
+reserves for reuse. Solver vectors held by the caller remain active.
+Freed worker buffers can still count towards the process memory shown by
+`nvidia-smi` until the pool returns that space to the driver.
 
 ## Implementation sources
 
-- [Constructor defaults and execution restrictions](https://github.com/BennyZhang-Codes/HighOrderMRI.jl/blob/6f056503645309e33ed77b6b849dd534c9d58c12/src/EncodingOperator/HighOrderLowRankOp.jl).
-- [Rank partitioning, batching, host communication, and cleanup](https://github.com/BennyZhang-Codes/HighOrderMRI.jl/blob/6f056503645309e33ed77b6b849dd534c9d58c12/src/EncodingOperator/LowRank/rank_sharded_shared.jl).
-- [Channel/readout evaluation and normal ownership](https://github.com/BennyZhang-Codes/HighOrderMRI.jl/blob/6f056503645309e33ed77b6b849dd534c9d58c12/src/EncodingOperator/LowRank/multi_gpu_normal_operator.jl).
-- [FP64 no-add check and guarded fallback](https://github.com/BennyZhang-Codes/HighOrderMRI.jl/blob/6f056503645309e33ed77b6b849dd534c9d58c12/src/EncodingOperator/LowRank/distributed_shared_spatial_basis.jl).
+See the [current source layout](/guide/operators#implementation-paths).
+Both operator families use `gpu_workers.jl` for task dispatch and
+`gpu_lifecycle.jl` for cleanup.
+The rank schedule, transfer pipeline and shard operations live in
+`LowRank/Execution/` alongside the channel and readout backends.
+`LowRank/Basis/incremental_distributed.jl` contains the distributed basis update.
 
-See [Low-rank shared subspace](/theory/low-rank) and
-[References and source notes](/references) for the approximation algorithms
-and their scientific background.
+See the [LowRank API](/reference/highorderlowrankop) for the constructor
+and [resource lifecycle](/reference/resources) for backend ownership.

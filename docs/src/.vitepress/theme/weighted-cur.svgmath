@@ -1,0 +1,29 @@
+cross \mathbf H[\class{time}{T},\class{space}{J}]
+
+rows \class{time}{T}
+
+cols \class{space}{J}
+
+svd
+  \mathbf X=\class{time}{D_t^{1/2}}\mathbf H[T,J]\class{space}{D_v^{1/2}}=U\Sigma V^{\mathsf H}
+
+map L=\class{space}{D_v^{1/2}}V_R\Sigma_R^{-1}
+
+round
+  \class{time}{Q_{32}[T,:]}=\operatorname{round}_{32}\!\left(H[T,J]L\right)
+
+cal B=D_t^{1/2}\class{time}{Q_{32}[T,:]}
+
+fit M_R=B^\dagger D_t^{1/2}
+
+predict
+  H\approx\class{time}{Q_{32}}\,\class{space}{S^{\mathsf H}}
+
+test
+  \max(e_{\mathrm{mask}},e_{\mathrm{ROI}})\le\epsilon_H
+
+q \class{time}{Q_{32}}=\operatorname{round}_{32}\!\left(H[:,J]L\right)
+
+s \class{space}{S_{\mathrm{fit}}^{\mathsf H}}=M_R\,H[T,:]
+
+next R\leftarrow R+1

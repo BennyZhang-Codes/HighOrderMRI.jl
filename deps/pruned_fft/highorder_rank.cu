@@ -26,17 +26,40 @@ __device__ __forceinline__ float weight(const BatchPoint& a,int axis,int i) {
     return axis==0 ? a.x[i] : (axis==1 ? a.y[i] : a.z[i]);
 }
 
+// Keep the same rounding as the separate ComplexF32 multiplication, even
+// when the interpolation itself is compiled with fused multiply-add enabled.
+__device__ __forceinline__ float2 multiply(float2 a,float2 b) {
+    return make_float2(__fsub_rn(__fmul_rn(a.x,b.x),__fmul_rn(a.y,b.y)),
+                       __fadd_rn(__fmul_rn(a.x,b.y),__fmul_rn(a.y,b.x)));
+}
+
 // Four lanes per ADC, each covering a disjoint 3 × 3 × 6 stencil.
-template<typename T>
+template<typename T,bool fused=false,bool packed=false>
 __device__ __forceinline__ void gather4(float2* __restrict__ samples,
         const float2* __restrict__ grid,const float4* __restrict__ records,
-        const int4* __restrict__ tiles,int nx,int ny,int nz,float scale) {
-    const int4 tile=tiles[blockIdx.x];
+        const int4* __restrict__ tiles,int nx,int ny,int nz,float scale,
+        const short4* __restrict__ origins=nullptr,int nt=0,const float2* __restrict__ qtime=nullptr) {
+    // A fused block is launched with 256 lanes and covers 64 consecutive records.
+    const int4 tile=fused ? make_int4(blockIdx.x*64,nt,0,0) : tiles[blockIdx.x];
     int lane=threadIdx.x&3;
     const unsigned mask=15u << (threadIdx.x&28);
     for(int i=tile.x+threadIdx.x/4;i<tile.y;i+=blockDim.x/4) {
         T a=read_point<T>(records+i*5);
-        int x0=(tile.z&65535)+a.first%W,y0=(tile.z>>16)+(a.first/W)%W,z0=tile.w+a.first/(W*W);
+        int x0,y0,z0;
+        if constexpr(packed) {
+            x0=a.first&1023;
+            y0=(a.first>>10)&1023;
+            z0=a.first>>20;
+        } else if constexpr(fused) {
+            short4 o=origins[i];
+            x0=o.x;
+            y0=o.y;
+            z0=o.z;
+        } else {
+            x0=(tile.z&65535)+a.first%W;
+            y0=(tile.z>>16)+(a.first/W)%W;
+            z0=tile.w+a.first/(W*W);
+        }
         float2 v={0.f,0.f};
         #pragma unroll
         for(int z=0;z<6;++z) {
@@ -62,7 +85,15 @@ __device__ __forceinline__ void gather4(float2* __restrict__ samples,
             v.x+=__shfl_xor_sync(mask,v.x,n,4);
             v.y+=__shfl_xor_sync(mask,v.y,n,4);
         }
-        if(lane==0) samples[a.sample]=v;
+        if(lane==0) {
+            if constexpr(fused) {
+                float2 term=multiply(v,qtime[i]), sum=samples[i];
+                samples[i]=make_float2(sum.x+term.x,sum.y+term.y);
+            } else {
+                samples[a.sample]=v;
+            }
+        }
+        if constexpr(fused) break; // One group of four lanes per record.
     }
 }
 
@@ -72,10 +103,29 @@ extern "C" __global__ void rank_gather4(float2* __restrict__ samples,
     gather4<Point>(samples,grid,records,tiles,nx,ny,nz,scale);
 }
 
+// Consecutive groups of four lanes can now cross tile boundaries. The
+// absolute origins are stored separately to keep the tiled point ABI intact.
+// The accumulator and Q column are both in this worker's record order.
+extern "C" __global__ void rank_gather4_q(float2* __restrict__ samples,
+        const float2* __restrict__ grid,const float4* __restrict__ records,
+        const short4* __restrict__ origins,int nt,int nx,int ny,int nz,float scale,
+        const float2* __restrict__ q) {
+    gather4<Point,true>(samples,grid,records,nullptr,nx,ny,nz,scale,origins,nt,q);
+}
+
+// On grids of at most 1024 points per axis, record.first stores three
+// ten-bit absolute coordinates in place of the separate origin array.
+extern "C" __global__ void rank_gather4_q_packed(float2* __restrict__ samples,
+        const float2* __restrict__ grid,const float4* __restrict__ records,
+        int nt,int nx,int ny,int nz,float scale,const float2* __restrict__ q) {
+    gather4<Point,true,true>(samples,grid,records,nullptr,nx,ny,nz,scale,nullptr,nt,q);
+}
+
 // One owner per stencil point. Synchronize between ADCs because their
 // stencils can overlap. Only the final tile flush needs atomic adds.
-extern "C" __global__ void rank_output216(float2* grid,const float2* samples,
-        const Point* records,const int4* tiles,int nx,int ny,int nz) {
+template<bool fused,bool packed=false>
+__device__ __forceinline__ void output216(float2* grid,const float2* samples,
+        const Point* records,const int4* tiles,int nx,int ny,int nz,const float2* q) {
     __shared__ float re[NW], im[NW];
     __shared__ float w[64][18];
     __shared__ int start[64];
@@ -88,8 +138,15 @@ extern "C" __global__ void rank_output216(float2* grid,const float2* samples,
     for(int k=b.x;k<b.y;k+=64) {
         int n=min(64,b.y-k);
         if(t<n) {
-            start[t]=records[k+t].first;
-            coef[t]=samples[records[k+t].sample];
+            int origin=records[k+t].first;
+            // Each tile starts on a multiple of eight along every axis.
+            start[t]=packed ? (origin&7)+W*(((origin>>10)&7)+W*((origin>>20)&7)) : origin;
+            if constexpr(fused) {
+                float2 v=q[k+t];
+                coef[t]=multiply(samples[k+t],make_float2(v.x,-v.y));
+            } else {
+                coef[t]=samples[records[k+t].sample];
+            }
             #pragma unroll
             for(int j=0;j<18;++j) w[t][j]=records[k+t].w[j];
         }
@@ -115,6 +172,21 @@ extern "C" __global__ void rank_output216(float2* grid,const float2* samples,
             atomicAdd(&grid[j].y,c);
         }
     }
+}
+
+extern "C" __global__ void rank_output216(float2* grid,const float2* samples,
+        const Point* records,const int4* tiles,int nx,int ny,int nz) {
+    output216<false>(grid,samples,records,tiles,nx,ny,nz,nullptr);
+}
+
+extern "C" __global__ void rank_output216_q(float2* grid,const float2* samples,
+        const Point* records,const int4* tiles,int nx,int ny,int nz,const float2* q) {
+    output216<true>(grid,samples,records,tiles,nx,ny,nz,q);
+}
+
+extern "C" __global__ void rank_output216_q_packed(float2* grid,const float2* samples,
+        const Point* records,const int4* tiles,int nx,int ny,int nz,const float2* q) {
+    output216<true,true>(grid,samples,records,tiles,nx,ny,nz,q);
 }
 
 // Each coil uses the same point table and a separate contiguous FFT volume.

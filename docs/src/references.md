@@ -1,6 +1,6 @@
 # References
 
-This page collects the literature cited throughout the documentation. Use the topic index to choose a starting point, then follow the linked guide for the package's equations, assumptions, and implementation choices. Constructor arguments and defaults are listed in the [API reference](/api).
+Use the topic index to find a paper and the corresponding equations or implementation notes. The [API reference](/api) lists the package defaults.
 
 ## Reading by topic
 
@@ -10,18 +10,18 @@ This page collects the literature cited throughout the documentation. Use the to
 | Randomized low-rank approximation and truncated SVD | [4](#ref-4), [5](#ref-5), [21](#ref-21) | [Low-rank shared subspace](/theory/low-rank) |
 | Parallel factorization and shared-subspace foundations | [22](#ref-22), [23](#ref-23) | [Low-rank shared subspace](/theory/low-rank#relation-to-previous-methods) |
 | Snapshot POD, gappy fitting and QR point selection | [25](#ref-25), [26](#ref-26), [16](#ref-16), [17](#ref-17) | [Direct Shared (Global strategy)](/theory/joint-adaptive-low-rank) |
-| Phase-aware covering and global residual certification | [27](#ref-27), [29](#ref-29) | [Selection and audit](/theory/joint-adaptive-low-rank#rank-selection-and-final-audit) |
+| Phase-based sampling and bounds on the mean residual | [27](#ref-27), [29](#ref-29) | [Selection and audit](/theory/joint-adaptive-low-rank#rank-selection-and-final-audit) |
 | Spectral truncation and MRI separable approximations | [5](#ref-5), [28](#ref-28), [30](#ref-30) | [Error budget and related work](/theory/joint-adaptive-low-rank#full-time-recompression-and-total-error) |
+| CUR decomposition and generalized Nyström approximation | [31](#ref-31), [32](#ref-32) | [Weighted CUR](/theory/weighted-cur) |
+| Other approaches to off-resonance and spatial modulation | [18](#ref-18), [19](#ref-19), [20](#ref-20) | [Related methods](/theory/low-rank#relation-to-previous-methods) |
 | Field monitoring and gradient impulse responses | [6](#ref-6), [7](#ref-7) | [Field preprocessing and synchronization](/guide/field-preprocessing) |
 | Field/data synchronization and related trajectory-correction methods | [8](#ref-8), [9](#ref-9), [10](#ref-10), [11](#ref-11) | [Field preprocessing and synchronization](/guide/field-preprocessing) |
 | Receive-channel compression and noise weighting | [12](#ref-12), [13](#ref-13), [14](#ref-14), [15](#ref-15) | [Coil compression](/guide/coil-compression) |
-| Explicit phase storage and GPU reconstruction | [24](#ref-24) | [Relation to the non-Fourier SENSE preprint](/guide/performance#relation-to-the-non-fourier-sense-preprint) |
+| Explicit phase storage and GPU reconstruction | [24](#ref-24) | [GEMM and phase reuse](/guide/explicit-gemm) · [Phase storage and timing](/guide/performance#relation-to-the-non-fourier-sense-preprint) |
 
-Entries 2 and 14 identify published errata; consult those corrections when using the papers. Reference 24 links to the cited preprint version.
+Entries [2](#ref-2) and [14](#ref-14) include published corrections. Entry [24](#ref-24) links to the cited version of the preprint.
 
 ## Bibliography
-
-Reference numbers and `ref-N` anchors are shared across the site.
 
 <ol class="homri-references">
   <li id="ref-1">Wilm BJ, Barmet C, Pavan M, Pruessmann KP. Higher order reconstruction for MRI in the presence of spatiotemporal field perturbations. <em>Magn Reson Med</em>. 2011;65:1690-1701. <a href="https://doi.org/10.1002/mrm.22767" target="_blank" rel="noreferrer">doi:10.1002/mrm.22767</a></li>
@@ -48,10 +48,12 @@ Reference numbers and `ref-N` anchors are shared across the site.
   <li id="ref-22">Demmel J, Grigori L, Hoemmen M, Langou J. Communication-optimal parallel and sequential QR and LU factorizations. <em>SIAM J Sci Comput</em>. 2012;34:A206-A239. <a href="https://doi.org/10.1137/080731992" target="_blank" rel="noreferrer">doi:10.1137/080731992</a></li>
   <li id="ref-23">Himpe C, Leibner T, Rave S. Hierarchical approximate proper orthogonal decomposition. <em>SIAM J Sci Comput</em>. 2018;40:A3267-A3292. <a href="https://doi.org/10.1137/16M1085413" target="_blank" rel="noreferrer">doi:10.1137/16M1085413</a></li>
   <li id="ref-24">Bianchi S, Pruessmann KP. A GPU-enhanced workflow for non-Fourier SENSE reconstruction. <em>arXiv</em> [preprint]. 2026;<a href="https://arxiv.org/abs/2604.09233v1" target="_blank" rel="noreferrer">2604.09233v1</a>. Submitted April 10, 2026. <a href="https://doi.org/10.48550/arXiv.2604.09233" target="_blank" rel="noreferrer">doi:10.48550/arXiv.2604.09233</a>. <a href="https://arxiv.org/html/2604.09233v1#Sx4.SSx5" target="_blank" rel="noreferrer">Implementation section</a>.</li>
-  <li id="ref-25">Sirovich L. Turbulence and the dynamics of coherent structures. Part I: Coherent structures. <em>Q Appl Math</em>. 1987;45:561-571. <a href="https://doi.org/10.1090/qam/910462" target="_blank" rel="noreferrer">doi:10.1090/qam/910462</a></li>
+  <li id="ref-25">Sirovich L. Turbulence and the dynamics of coherent structures. I. Coherent structures. <em>Q Appl Math</em>. 1987;45:561-571. <a href="https://doi.org/10.1090/qam/910462" target="_blank" rel="noreferrer">doi:10.1090/qam/910462</a></li>
   <li id="ref-26">Everson R, Sirovich L. Karhunen-Loève procedure for gappy data. <em>J Opt Soc Am A</em>. 1995;12:1657-1664. <a href="https://doi.org/10.1364/JOSAA.12.001657" target="_blank" rel="noreferrer">doi:10.1364/JOSAA.12.001657</a>. <a href="https://empslocal.ex.ac.uk/people/staff/reverson/uploads/Site/gappy.pdf" target="_blank" rel="noreferrer">Author manuscript</a>.</li>
   <li id="ref-27">Gonzalez TF. Clustering to minimize the maximum intercluster distance. <em>Theor Comput Sci</em>. 1985;38:293-306. <a href="https://doi.org/10.1016/0304-3975(85)90224-5" target="_blank" rel="noreferrer">doi:10.1016/0304-3975(85)90224-5</a></li>
   <li id="ref-28">Mirsky L. Symmetric gauge functions and unitarily invariant norms. <em>Q J Math</em>. 1960;11:50-59. <a href="https://doi.org/10.1093/qmath/11.1.50" target="_blank" rel="noreferrer">doi:10.1093/qmath/11.1.50</a></li>
   <li id="ref-29">Maurer A, Pontil M. Empirical Bernstein bounds and sample variance penalization. <em>Proceedings of the 22nd Annual Conference on Learning Theory (COLT)</em>. 2009. <a href="https://doi.org/10.48550/arXiv.0907.3740" target="_blank" rel="noreferrer">doi:10.48550/arXiv.0907.3740</a>. <a href="https://arxiv.org/html/0907.3740v1#Thmtheorem4" target="_blank" rel="noreferrer">Theorem 4</a> gives the fixed-function bounded-loss inequality discussed here.</li>
   <li id="ref-30">Sutton BP, Noll DC, Fessler JA. Fast, iterative image reconstruction for MRI in the presence of field inhomogeneities. <em>IEEE Trans Med Imaging</em>. 2003;22:178-188. <a href="https://doi.org/10.1109/TMI.2002.808360" target="_blank" rel="noreferrer">doi:10.1109/TMI.2002.808360</a></li>
+  <li id="ref-31">Mahoney MW, Drineas P. CUR matrix decompositions for improved data analysis. <em>Proc Natl Acad Sci USA</em>. 2009;106:697-702. <a href="https://doi.org/10.1073/pnas.0803205106" target="_blank" rel="noreferrer">doi:10.1073/pnas.0803205106</a></li>
+  <li id="ref-32">Nakatsukasa Y. Fast and stable randomized low-rank matrix approximation. <em>arXiv</em> [preprint]. 2020;<a href="https://arxiv.org/abs/2009.11392" target="_blank" rel="noreferrer">2009.11392</a>. <a href="https://doi.org/10.48550/arXiv.2009.11392" target="_blank" rel="noreferrer">doi:10.48550/arXiv.2009.11392</a></li>
 </ol>

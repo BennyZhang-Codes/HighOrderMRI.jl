@@ -1,0 +1,10 @@
+integrate
+  k(t)=k(0)+\int_0^t f(s)\,\mathrm{d}s
+
+phase
+  k(t)=\phi(t)/(2\pi)
+
+offset \mathrm{StartTime}_i+\tau
+
+query
+  \class{time}{k_i(t_{\mathrm{ADC}}+\mathrm{StartTime}_i+\tau)}

@@ -1,110 +1,137 @@
 # Encoding algorithms and implementations {#encoding-operators}
 
-Two families implement the same physical signal model: **Explicit** evaluates
-the selected phase directly; **LowRank** approximates the residual phase while
-retaining the first-order Fourier terms in an NFFT.
+Both families use the same [signal model](/theory/encoding-model). Choose
+**Explicit** to evaluate the full phase directly, or **LowRank** to
+combine a nonuniform FFT with an approximation of the residual modulation.
 
-| Family | Public entry | Choices |
-|:--|:--|:--|
-| [Explicit](/guide/explicit) | `HighOrderExplicitOp` | [Array](/guide/explicit-array), CUDA acceleration: [Direct kernel](/guide/explicit-kernel) or [GEMM and phase-reuse](/guide/explicit-gemm) |
-| [LowRank](/guide/low-rank) | `HighOrderLowRankOp` | [Per-readout](/guide/per-readout), [Incremental Shared](/guide/incremental-shared), [Direct Shared](/guide/direct-shared) |
+<div class="method-tree">
+<div>
 
-Direct Shared has [Per-readout](/guide/direct-shared-per-readout) and
-[Global](/guide/direct-shared-global) strategies. These describe shared-basis
-construction and rank selection, independently of CUDA scheduling and FFT
-execution. The default LowRank method remains Incremental Shared.
-Global offers its default policy, Dual Region and [Weighted CUR](/guide/weighted-cur).
+**[Explicit](/guide/explicit)**
 
-```mermaid
-flowchart TD
-    M["Common encoding model"] --> E["Explicit"]
-    M --> L["LowRank"]
-    E --> A["Array"]
-    E --> K["CUDA acceleration"]
-    K --> D["Direct kernel"]
-    K --> G["GEMM and phase-reuse"]
-    L --> P["Per-readout"]
-    L --> I["Incremental Shared"]
-    L --> S["Direct Shared"]
-    S --> R["Per-readout strategy"]
-    S --> F["Global strategy"]
-```
+`HighOrderExplicitOp`
+
+- [Array](/guide/explicit-array) · default
+- [CUDA acceleration](/reference/explicit-cuda)
+  - [Direct kernel](/guide/explicit-kernel)
+  - [GEMM and phase-reuse](/guide/explicit-gemm)
+
+For a small reference problem, start with Array on the CPU. For repeated
+normal products on a GPU, [GEMM can reuse phase blocks](/guide/explicit#method-overview).
+
+</div>
+<div>
+
+**[LowRank](/guide/low-rank)**
+
+`HighOrderLowRankOp`
+
+- [Per-readout](/guide/per-readout)
+- [Incremental Shared](/guide/incremental-shared) · default
+- [Direct Shared](/guide/direct-shared)
+  - [Per-readout strategy](/guide/direct-shared-per-readout)
+  - [Global strategy](/guide/direct-shared-global)
+    - [Default policy](/guide/direct-shared-global)
+    - [Dual Region](/guide/direct-shared-global#dual-region-policy)
+    - [Weighted CUR](/guide/weighted-cur)
+
+</div>
+</div>
+
+The [Per-readout method](/guide/per-readout#method-overview) keeps separate
+bases. [Incremental Shared](/theory/low-rank#method-overview) merges them
+readout by readout. [Direct Shared](/theory/joint-adaptive-low-rank#method-overview)
+builds one basis, even when its Per-readout strategy checks each readout
+separately. [Dual Region](/guide/direct-shared-global#method-overview)
+and [Weighted CUR](/theory/weighted-cur#method-overview) check both the
+full mask and an ROI. [GPU scheduling](/guide/multi-gpu#method-overview)
+determines how the GPUs share the work.
 
 ## Method selection {#implementations}
 
 ```julia
+# kspha has size (nTerm, nSam, nDyn), times has size (nSam, nDyn).
+kspha_matrix = reshape(kspha, size(kspha, 1), :)
+times_vector = vec(times)
 explicit = HighOrderExplicitOp(grid, kspha_matrix, times_vector;
-    implementation=:array, arrayType=Array)
+    fieldmap, csm, mask, implementation=:array, arrayType=Array)
 incremental = HighOrderLowRankOp(grid, kspha, times;
-    method=:incremental_shared, arrayType=Array)
+    fieldmap, csm, mask, method=:incremental_shared, arrayType=Array)
 direct = HighOrderLowRankOp(grid, kspha, times;
-    method=:direct_shared, strategy=:global, epsilon_H=0.01, arrayType=Array)
+    fieldmap, csm, mask, method=:direct_shared, strategy=:global, epsilon_H=0.01, arrayType=Array)
 ```
 
-These are construction patterns; supply the same measured fieldmap, CSM, mask
-and full data in a controlled comparison. They are not complete runnable data
-examples. The [Explicit API](/reference/highorderexplicitop) and
-[LowRank API](/reference/highorderlowrankop) contain complete CPU examples.
-
-Use `HighOrderExplicitOp` for Explicit and `HighOrderLowRankOp` for LowRank.
-Explicit selects its implementation with `implementation`; LowRank selects
-its construction with `method` and `strategy`. Execution and solver settings
-are configured separately.
+These calls assume prepared inputs. Reshaping combines the readouts
+without changing ADC order. Flatten any separate `concomitant` and
+`k_nominal` arrays the same way for Explicit. For self-contained CPU
+examples see the [Explicit API](/reference/highorderexplicitop) and
+[LowRank API](/reference/highorderlowrankop).
 
 ## Common inputs
 
-For a grid of size `(nX,nY,nZ)`:
+For a grid of size `(nX,nY,nZ)`, both operators use the following conventions.
 
-- `fieldmap`: `(nX,nY,nZ)`, or `(nX,nY)` when `nZ == 1`;
-- `csm`: `(nX,nY,nZ,nCha)`, or `(nX,nY,nCha)` when `nZ == 1`;
-- `mask`: the spatial grid shape;
-- `k_nominal`: first-order coefficients ordered as `kx`, `ky`, `kz`;
-- `recon_terms`: order-selection string defined in the [expanded encoding model](../theory/encoding-model.md#selecting-field-orders);
-- `concomitant`: optional integrated coefficients `(4,nSam)` for the explicit/single-dynamic operators or `(4,nSam,nDyn)` for dynamic LowRank, ordered as `z²`, `x²+y²`, `xz`, `yz`. Supply cycles/m² in the grid frame and origin; see [concomitant phase](/theory/encoding-model#optional-concomitant-phase).
+- `fieldmap` has shape `(nX,nY,nZ)` or, when `nZ == 1`, `(nX,nY)`.
+- `csm` has shape `(nX,nY,nZ,nCha)` or, when `nZ == 1`, `(nX,nY,nCha)`.
+- `mask` is a Boolean array with the same shape as `fieldmap`. Select at least one voxel.
+- `k_nominal` contains `kx`, `ky`, `kz` in that order. For Explicit use `(3,N)` with `N = nSam * nDyn`. LowRank requires `(3,nSam,nDyn)` even when you supply a single readout.
+- `recon_terms` selects the [field orders](/theory/encoding-model#selecting-field-orders). Disabling first-order error substitutes `k_nominal`, which defaults to the first-order rows of `kspha`.
+- `concomitant` holds the optional integrated coefficients in the order `z²`, `x²+y²`, `xz`, `yz`. Use `(4,N)` for Explicit and `(4,nSam,nDyn)` for LowRank. LowRank also accepts `(4,nSam)` for a single readout. Express the coefficients in cycles/m² using the grid's coordinate frame and origin. See [concomitant phase](/theory/encoding-model#optional-concomitant-phase).
 
-The operator column count is always `prod(grid.matrixSize)`. A mask removes background voxels from the encoding calculation, while the adjoint restores unencoded voxels as zeros in the full image vector.
+The operator always has `prod(grid.matrixSize)` columns. The mask excludes
+background voxels from encoding. The adjoint returns a full image vector
+with zeros outside the mask.
 
 ## Coil compression
 
-Both families and their existing concrete operators accept compressed data and compressed CSM through the same interface. Fit one `CoilCompressionTransform` and apply the same right-side transform to the data and sensitivity maps:
+For data in `(nSam,nDyn,nCha)` order, combine the sample and readout
+axes as above. Fit one `CoilCompressionTransform` and apply the same
+right-side transform to the data and sensitivity maps. This example
+assumes at least ten receive channels.
 
 ```julia
+data_matrix = reshape(data, length(times), :)
 data_cc, csm_cc, transform = compress_coils(
-    data,
+    data_matrix,
     csm;
     data_coil_dim=2,
     n_virtual_coils=10,
     noise_covariance,
 )
 
-op = HighOrderExplicitOp(grid, kspha, times; csm=csm_cc, arrayType=Array)
-image = recon_HOOp(op, data_cc, weights, rec_params)
+op = HighOrderExplicitOp(grid, kspha_matrix, times_vector;
+    fieldmap, csm=csm_cc, mask, arrayType=Array)
+image = recon_HOOp(op, data_cc, vec(weights), rec_params)
 ```
 
-The same `csm_cc` can be supplied to `HighOrderExplicitOp` or `HighOrderLowRankOp`. Using one transform for both acquired signals and coil sensitivities preserves the transformed signal equation; independently fitted transforms generally do not.
+Both `HighOrderExplicitOp` and `HighOrderLowRankOp` accept `csm_cc`.
+Applying the same transform to the acquired signals and coil sensitivities
+preserves the signal equation. Fitting separate transforms generally breaks
+this relationship.
 
-For a noise-only matrix with samples in rows and coils in columns, estimate
+If you have noise-only data, arrange the samples in rows and the coils in
+columns. Estimate the noise covariance before fitting the transform.
 
 ```julia
 noise_covariance = estimate_noise_covariance(noise_data; coil_dim=2)
 ```
 
-before fitting the transform. Omitting the covariance corresponds to an independent, equal-variance noise model. The whitening and compression equations are given in [Coil compression](/guide/coil-compression).
-
+Omitting the covariance assumes independent noise with equal variance
+across coils. See [Coil compression](/guide/coil-compression) for the
+whitening and compression equations.
 
 ## Array-based explicit evaluation {#highorderop-array-based-explicit-evaluation}
 
-The former Array section is now [Explicit: Array](/guide/explicit-array).
+Use [Array](/guide/explicit-array) to evaluate a small reference on the CPU or GPU.
 
 ## Direct kernel {#highorderkernelop-explicit-cuda-evaluation}
 
-The former Kernel section is now [Direct kernel](/guide/explicit-kernel).
+Use [direct CUDA kernels](/guide/explicit-kernel) to sum voxel contributions without storing a phase matrix.
 
 ## GPU-resident explicit reconstruction
 
-Resident direct execution is described in [Direct kernel](/guide/explicit-kernel);
-phase reuse, full caching, weights and memory accounting are in
-[GEMM and phase-reuse](/guide/explicit-gemm).
+For repeated normal products, compare the [resident direct kernel](/guide/explicit-kernel)
+with [GEMM and phase-reuse](/guide/explicit-gemm) under the same memory budget.
 
 ## Shared spatial representation {#highorderlowrankop-shared-spatial-representation}
 
@@ -115,24 +142,46 @@ See [Incremental Shared](/guide/incremental-shared) and
 
 See [Per-readout](/guide/per-readout) for local factors, streaming and regeneration.
 
-### Direct shared construction {#automatic-joint-shared-basis}
+### Direct Shared construction {#automatic-joint-shared-basis}
 
 See [Direct Shared](/guide/direct-shared) for both strategies and fixed-rank controls.
 
 ## Implementation paths
 
-`HighOrderExplicitOp` is the Explicit family type and constructor. Its
-internal Array and CUDA implementations live in `EncodingOperator/Explicit/`.
-`HighOrderLowRankOp` handles construction and products for all LowRank methods;
-its factor and execution components live in `EncodingOperator/LowRank/`.
-Both families work with `recon_HOOp` and the documented normal and resource
-interfaces.
+The two public constructors live in `src/EncodingOperator/`. Both families use
+`prep_kspha.jl` to select field terms, `gpu_workers.jl` to run distributed
+work and `gpu_lifecycle.jl` to [release GPU resources](/reference/resources).
+`HighOrderExplicitOp.jl` loads the Array and CUDA implementations in
+`Explicit/`. `HighOrderLowRankOp.jl` loads the LowRank components in the same
+`HighOrderMRI` module.
+
+| LowRank source | Responsibility |
+|:--|:--|
+| `phase_model.jl` | Split the Fourier and residual terms, scale the NFFT nodes and compute the grid-center phase. A single slice keeps the through-plane term in the residual. |
+| `operator_setup.jl` | Check the factor layout and execution options, gather masked inputs and prepare plans and workspaces. |
+| `Basis/` | Construct the residual factors and evaluate the phase approximation. Dual Region and Weighted CUR share the error calculation. Each policy selects and fits its own samples. Weighted CUR calibrates the spatial map against the rounded `ComplexF32` time factor. |
+| `Factors/` | Project factors in blocks, assemble device shards, store dense or Packed24 factors and manage per-readout caches. |
+| `Execution/` | Apply the forward, adjoint and weighted normal operators. The parent operator owns the distributed backend. Use `release_highorder_normal_backend!(op)` to release it or `close(op)` to also close the per-readout queue. |
+
+The default method is `method=:incremental_shared`. With `method=:per_readout`,
+each readout has independent spatial factors. With `method=:direct_shared`,
+the default `strategy=:per_readout` checks readouts individually and produces
+one shared basis. Setting `strategy=:global` without a `policy` keeps the
+original [Global strategy](/guide/direct-shared-global).
+
+LowRank setup folds the zeroth-order phase and mask normalization into the temporal
+factor once. By default, it also applies the half-voxel phase correction on
+even-sized axes. Set `nfft_center_correction=false` to omit that correction.
+Restoring an already corrected factor for [rank-sharded execution](/guide/multi-gpu)
+preserves these values.
+The same forward and adjoint methods serve all compatible shared bases.
 
 ## Numerical consistency checks
 
-Compare random complex forward, adjoint and weighted-normal products against
-an independent phase reference. Preserve data, initial image, weights,
-normalization, regularization, precision and solver when comparing complete
-reconstructions. Use [Scientific validation](/guide/validation) for the full
-numerical/physical evidence hierarchy, and [execution](/guide/multi-gpu) and
-[resources](/reference/resources) for device scheduling and cleanup.
+Apply the forward, adjoint and weighted normal operators to random complex
+vectors and compare the results with an independent phase reference. When
+comparing reconstructions, use the same data, initial image, weights,
+normalization, regularization, precision and solver. The
+[validation guide](/guide/validation) describes the numerical and physical
+checks. See [multi-GPU execution](/guide/multi-gpu) for device scheduling
+and [resource management](/reference/resources) for cleanup.

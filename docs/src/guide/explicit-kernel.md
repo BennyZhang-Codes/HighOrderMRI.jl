@@ -1,15 +1,13 @@
 # Explicit: Direct kernel {#explicit-kernel}
 
-CUDA acceleration provides a Direct kernel path and a
-[GEMM and phase-reuse](/guide/explicit-gemm) path. The unchanged API selector
-is `implementation=:kernel`. The Direct kernel path supports both host-vector
-and GPU-resident execution. Vector residency determines where solver vectors
-are stored and when transfers occur; it does not change the selected phase
-model.
+The Direct kernel sums voxel contributions as it evaluates the phase.
+It stores no sample-by-voxel phase matrix. In a normal product the forward
+and adjoint passes each evaluate the phase. [GEMM and phase-reuse](/guide/explicit-gemm)
+uses the same phase block for both passes.
 
-Direct kernel evaluates each encoding contribution and accumulates it by
-direct summation, without storing a sample-by-voxel complex phase matrix.
-In a normal application, forward and adjoint evaluate the phase separately.
+Select CUDA acceleration with `implementation=:kernel`. The Direct kernel
+can keep the solver vectors on the host or on the GPU. This changes when
+the operator transfers data, while the encoding model stays the same.
 
 ## Host-vector execution
 
@@ -38,10 +36,15 @@ CUDA backend; choosing the unified entry does not enable GPU residency.
 
 For a controlled comparison with another implementation, the grid, mask, field coefficients, coil maps, normalization, and reconstruction settings should be identical.
 
-When `kspha_dt` is supplied, the current derivative forward path falls back to the array-based CPU derivative implementation. Its adjoint remains the ordinary kernel encoding adjoint. Use `HighOrderExplicitOp(...; arrayType=CuArray, kspha_dt=...)` when the derivative forward product itself must execute on CUDA. Derivative mode requires `backend=:legacy` and ignores `concomitant`; ordinary legacy and resident encoding support supplied concomitant phase.
+With `implementation=:kernel`, `kspha_dt` requires `backend=:legacy`.
+The derivative forward product uses the CPU Array implementation and
+`nBlock` controls its temporary phase blocks. The adjoint still uses the
+ordinary CUDA encoding kernel. Both directions ignore `concomitant`
+in derivative mode. For a derivative forward calculation on CUDA, choose
+[`implementation=:array, arrayType=CuArray`](/guide/explicit-array).
 
 The legacy Float64 adjoint can exceed its fixed CUDA launch register budget.
-The resident direct backend caps Float64 adjoint threads separately.
+The resident direct backend caps Float64 adjoints at 128 threads per block.
 
 
 ## GPU-resident direct summation {#resident-direct-evaluation}
@@ -54,10 +57,10 @@ op = HighOrderExplicitOp(grid, kspha, times;
 ```
 
 `backend=:direct` evaluates the explicit forward and adjoint with resident
-CUDA kernels; CG vectors remain on the primary GPU. It does not form a
-complex phase matrix. For matrix products that reuse a phase block, select
-[GEMM and phase-reuse](/guide/explicit-gemm) instead. No backend is selected from a
-performance heuristic: the default remains the legacy host-vector path.
+CUDA kernels. CG vectors remain on the primary GPU. With multiple GPUs,
+the workers [split the samples](/guide/multi-gpu#resident-explicit-encoding-sample-decomposition)
+and exchange images and signals through host buffers. For matrix products
+that reuse a phase block, select [GEMM and phase-reuse](/guide/explicit-gemm).
 
 Call `close(op)` after the final CUDA-operator use. Weighting and resource
 ownership follow the common Explicit interface. See the [kernel API](/reference/explicit-cuda).

@@ -1,6 +1,6 @@
 # `CoilCombineSOS`
 
-Sum-of-squares produces a magnitude image from separate coil images. It
+Root-sum-of-squares produces a magnitude image from separate coil images. It
 discards phase; use a sensitivity-aware encoding reconstruction when the complex
 image is required.
 

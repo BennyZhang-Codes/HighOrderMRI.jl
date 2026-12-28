@@ -78,7 +78,7 @@ function live_main(args)
 end
 
 function command_main(args)
-    require(!isempty(args), "Expected plan, verify, archive, check-site, check-live, preview or dark-svg")
+    require(!isempty(args), "Expected plan, verify, archive, check-site, check-live or preview")
     command, rest = first(args), args[2:end]
     if command == "plan"
         plan_main(rest)
@@ -96,11 +96,6 @@ function command_main(args)
     elseif command == "preview"
         options = command_options(rest, ["--port", "--directory"])
         serve_preview(get(options, "--directory", normpath(joinpath(@__DIR__, "..", ".pages"))), parse(Int, get(options, "--port", "8775")))
-    elseif command == "dark-svg"
-        options = command_options(rest, ["--source", "--output"])
-        figures = normpath(joinpath(@__DIR__, "..", "src", "public", "figures", "adaptive-shared-basis"))
-        build_dark_svg(get(options, "--source", joinpath(figures, "Fig1_adaptive_shared_basis.svg")),
-                       get(options, "--output", joinpath(figures, "Fig1_adaptive_shared_basis_dark.svg")))
     else
         throw(ArgumentError("Unknown publication command $command"))
     end
