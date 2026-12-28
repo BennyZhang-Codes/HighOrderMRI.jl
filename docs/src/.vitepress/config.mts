@@ -87,6 +87,13 @@ export default defineConfig({
   },
   lastUpdated: !candidatePreview,
   head: [
+    // Apply the saved palettes before first paint. VitePress controls the dark class.
+    ['script', {}, `try {
+      for (const mode of ['light', 'dark']) {
+        const saved = localStorage.getItem('highordermri-palette-' + mode)
+        if (saved) document.documentElement.setAttribute('data-palette-' + mode, saved)
+      }
+    } catch {}`],
     ['meta', { name: 'theme-color', content: '#fcfaf5', media: '(prefers-color-scheme: light)' }],
     ['meta', { name: 'theme-color', content: '#0f1011', media: '(prefers-color-scheme: dark)' }],
     ['link', { rel: 'icon', href: icon }],
@@ -102,7 +109,7 @@ export default defineConfig({
           const source = md.utils.escapeHtml(tokens[i].content.trim())
           const tab = rule === 'math_inline' ? ' tabindex="0"' : ''
           return render(tokens, i, options, env, self).replace(/^<mjx-container /,
-            () => `<mjx-container data-latex="${source}" role="button" title="Copy LaTeX"${tab} `)
+            () => `<mjx-container data-latex="${source}" role="button" aria-haspopup="menu" title="Right-click for formula options"${tab} `)
         }
       }
       const originalLink = md.renderer.rules.link_open

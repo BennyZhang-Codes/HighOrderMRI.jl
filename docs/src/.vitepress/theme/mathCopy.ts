@@ -1,21 +1,11 @@
-import { onMounted, onUnmounted } from 'vue'
+import { onUnmounted } from 'vue'
 
-// VitePress replaces the page on navigation. Delegate to the current formula.
 export function useMathCopy() {
   let notice: HTMLElement | undefined
   let timer: number
 
-  async function copy(event: MouseEvent | KeyboardEvent) {
-    const target = event.target
-    if (!(target instanceof Element) || event.defaultPrevented) return
-    const formula = target.closest<HTMLElement | SVGElement>('[data-latex][role="button"]')
-    if (!formula?.dataset.latex || target.closest('a, button')) return
-    if (event instanceof KeyboardEvent) {
-      if (event.repeat || !['Enter', ' '].includes(event.key)) return
-      event.preventDefault()
-    } else if (window.getSelection()?.isCollapsed === false) return
-
-    const source = formula.dataset.latex
+  async function copy(formula: HTMLElement | SVGElement) {
+    const source = formula.dataset.latex!
     const parent = formula.closest('dialog') ?? document.body
     try {
       await navigator.clipboard.writeText(source)
@@ -48,14 +38,9 @@ export function useMathCopy() {
     timer = window.setTimeout(() => notice?.remove(), 1400)
   }
 
-  onMounted(() => {
-    document.addEventListener('click', copy)
-    document.addEventListener('keydown', copy)
-  })
   onUnmounted(() => {
-    document.removeEventListener('click', copy)
-    document.removeEventListener('keydown', copy)
     clearTimeout(timer)
     notice?.remove()
   })
+  return copy
 }

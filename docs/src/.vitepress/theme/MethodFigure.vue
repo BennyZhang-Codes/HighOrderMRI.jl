@@ -8,11 +8,12 @@ const enlarged = ref(false)
 async function enlarge() {
   enlarged.value = true
   await nextTick()
-  // Only the enlarged diagram exposes individual equations as copy targets.
+  // In the thumbnail, the whole diagram is the zoom button.
   preview.value?.querySelectorAll('g[data-latex]').forEach(equation => {
     equation.setAttribute('tabindex', '0')
     equation.setAttribute('role', 'button')
-    equation.setAttribute('aria-label', 'Copy LaTeX: ' + equation.getAttribute('data-latex'))
+    equation.setAttribute('aria-haspopup', 'menu')
+    equation.setAttribute('aria-label', 'Formula options for ' + equation.getAttribute('data-latex'))
   })
   preview.value?.showModal()
 }

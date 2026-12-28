@@ -1,28 +1,14 @@
-/* Warm paper and burgundy. The figures keep blue and orange for time and space. */
+@import './palettes.css';
+
+/* Time and space keep their colors in every palette. */
 :root {
-  --vp-c-bg: #fcfaf5;
-  --vp-c-bg-alt: #f2eee5;
-  --vp-c-bg-soft: #f4f0e8;
   --vp-c-bg-elv: var(--vp-c-bg);
   --vp-c-default-soft: var(--vp-c-bg-soft);
-  --vp-c-divider: #dfd9cd;
   --vp-c-border: var(--vp-c-divider);
-  --vp-c-text-1: #2b2926;
-  --vp-c-text-2: #59544d;
-  --vp-c-text-3: #6b6258;
-  --vp-c-brand-1: #8b283d;
-  --vp-c-brand-2: #691b2a;
   --vp-c-brand-3: var(--vp-c-brand-1);
-  --vp-c-brand-soft: #f1e0de;
   --mri-figure-ink: var(--vp-c-text-1);
-  --mri-figure-line: #786e63;
   --mri-field: #285ca6;
   --mri-space: #b14f20;
-  --mri-heading: #302427;
-  --mri-rule: #b28382;
-  --mri-tint: #f6f2ea;
-  --vp-code-color: #713842;
-  --vp-code-bg: #efeae1;
   --vp-code-block-bg: var(--vp-c-bg-soft);
   --vp-code-line-height: 1.75;
   --vp-button-brand-text: #fff;
@@ -36,27 +22,11 @@
   --vp-font-family-base: 'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif;
 }
 
-/* Graphite and vermilion. */
 .dark {
-  --vp-c-bg: #18191a;
-  --vp-c-bg-alt: #101112;
-  --vp-c-bg-soft: #252628;
+  --mri-nav-bg: var(--vp-c-bg-alt);
   --vp-c-bg-elv: var(--vp-c-bg-soft);
-  --vp-c-divider: #3b3b3c;
-  --vp-c-text-1: #e7e7e8;
-  --vp-c-text-2: #c5c5c6;
-  --vp-c-text-3: #a9a9ab;
-  --vp-c-brand-1: #ffab91;
-  --vp-c-brand-2: #ffc6b7;
-  --vp-c-brand-soft: #4a2d25;
-  --mri-figure-line: #b8b7b6;
   --mri-field: #9ec6ff;
   --mri-space: #f3ae75;
-  --mri-heading: #f6f6f5;
-  --mri-rule: #756c66;
-  --mri-tint: #212224;
-  --vp-code-color: #f0cec4;
-  --vp-code-bg: #2c2d2e;
   --vp-button-brand-text: #16181a;
 }
 
@@ -149,15 +119,10 @@
 .VPNavBarTitle .title { color: var(--mri-heading); font-weight: 680; letter-spacing: -.022em; }
 .VPNavBarTitle .logo { width: 28px; height: 28px; margin-right: 10px; }
 .VPNav .VPNavBar.home { background: var(--vp-nav-bg-color); border-bottom: 1px solid var(--vp-c-divider); }
+:root.dark:is(:not([data-palette-dark]), [data-palette-dark="graphite"]) { --mri-nav-bg: #0f1011; }
 .dark .VPNav .VPNavBar {
-  --vp-nav-bg-color: #0f1011;
-  --vp-c-bg-alt: #333437;
+  --vp-nav-bg-color: var(--mri-nav-bg);
   --vp-c-bg-elv: #292a2c;
-  --vp-c-text-1: #f6f6f4;
-  --vp-c-text-2: #d4d4d3;
-  --vp-c-text-3: #c2c2c2;
-  --vp-c-divider: #494a4b;
-  --mri-heading: #fff;
   background-color: var(--vp-nav-bg-color);
 }
 .dark .VPNavBar .VPNavBarTitle .title { border-color: transparent; }
@@ -269,7 +234,22 @@
   overflow: visible;
 }
 .vp-doc mjx-container:not([display]) > svg { max-width: 100%; height: auto; }
-.vp-doc [data-latex][role='button'] { cursor: copy; }
+.vp-doc [data-latex][role='button'] { cursor: context-menu; }
+.vp-doc mjx-container:has(> .math-source) > :is(svg, mjx-assistive-mml) { display: none !important; }
+.vp-doc .math-source {
+  font: .9em/1.55 var(--vp-font-family-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--vp-code-color);
+  cursor: text;
+  user-select: text;
+}
+.vp-doc mjx-container[display] > .math-source { display: block; text-align: left; }
+.vp-doc mjx-container:not([display]) > .math-source {
+  padding: .08em .22em;
+  border-radius: 3px;
+  background: var(--vp-code-bg);
+}
 .vp-doc dialog g[data-latex] { pointer-events: bounding-box; }
 .vp-doc mjx-container[data-latex]:hover { background: var(--vp-c-brand-soft); }
 .vp-doc dialog g[data-latex]:hover { color: var(--vp-c-brand-1); }
@@ -335,4 +315,9 @@
   .VPNavBar .VPNavBarSearch { padding-left: 8px; }
   .VPNavBarSearchButton .text, .VPNavBarSearchButton .keys { display: none; }
   .VPNavBarMenu .VPFlyout > .button { padding-inline: 5px; font-size: 13px; }
+}
+@media (min-width: 768px) and (max-width: 835px), (min-width: 960px) and (max-width: 1060px) {
+  .VPNavBarMenu .VPFlyout > .button { padding-inline: 4px; }
+  .VPNavBarMenu .VPFlyout > .button .text { font-size: 13px; }
+  .VPNavBarMenu .VPFlyout > .button .text-icon { display: none; }
 }

@@ -1,17 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-labelledby="title">
-  <title id="title">HighOrderMRI.jl</title>
-  <style>
-    @media (prefers-color-scheme: dark) {
-      .magnet { color: #dcebf2 }
-      .signal { color: #79d6c8 }
-    }
-  </style>
-  <g class="magnet" color="#0e2c40" stroke-linecap="round">
-    <path fill="currentColor" d="M5 51V28C5 14 16 3 32 3S59 14 59 28V51Q59 55 55 55H44.3L40.8 45.96A20 20 0 1 0 23.2 45.96L19.7 55H9Q5 55 5 51Z"/>
-    <g class="signal" color="#006d6c">
-      <path fill="currentColor" d="M25.7 45H38.3L42.55 56H21.45Z"/>
-      <path fill="none" d="M22.5 29C25 29 25 23 28 23C31.5 23 32.5 35 36 35C39 35 39 29 41.5 29" stroke="currentColor" stroke-width="3.4"/>
-    </g>
-    <path d="M22.5 19V39M41.5 19V39" stroke="currentColor" stroke-width="4.2"/>
-  </g>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="HighOrderMRI.jl" stroke-linejoin="round" stroke-linecap="round">
+  <path fill="none" stroke="#5C6875" stroke-width="6.6" d="M19 48A23.4 23.4 0 1 1 45 48"/>
+  <path fill="#B54062" fill-rule="evenodd" d="M27 45H37L43 58H21Z"/>
+  <path fill="none" stroke="#B54062" stroke-width="4.1" d="M21.5 29C25.5 29 24.5 21.8 28 21.8C31.5 21.8 32.5 36.2 36 36.2C39.5 36.2 38.5 29 42.5 29"/>
+  <path fill="none" stroke="#5C6875" stroke-width="4.7" d="M21.5 18V39M42.5 18V39"/>
 </svg>
